@@ -112,12 +112,25 @@ jobs:
             fi
           done
 
-      # NUM_COORD is the one input the generator is documented to reject. If it
-      # ever stops rejecting it, the fleet silently builds a split-brain key
-      # directory, so the failure path is worth a check of its own.
+      # Several coordinators are pods, not a cluster: each must get its own
+      # servers, its own exporter, and a place in the aggregator tree. A
+      # generator that wired two coordinators to one set of servers, or left a
+      # coordinator with no exporter, would start cleanly and report half a
+      # fleet.
+      - name: Several coordinators and an aggregator tree
+        run: |
+          NUM_COORD=4 AGG_FANOUT=2 L2_DEDUP=1 L2_SHARED=1 NUM_SERVERS=8 \
+            python3 scripts/gen_compose.py
+          docker compose -f docker/docker-compose.yml \
+            --profile stim --profile restore config -q
+          python3 scripts/check_pods.py 4 8 3
+
       - name: Reject an unsupported fleet shape
         run: |
-          if NUM_COORD=2 python3 scripts/gen_compose.py 2>/dev/null; then
-            echo "generator accepted NUM_COORD=2; v0.5.8 has no clustering" >&2
-            exit 1
-          fi
+          for bad in NUM_COORD=0 NUM_COORD=4 AGG_FANOUT=1 EVENT_TRANSPORT=amqp \
+                     L2_DATA_DIR=relative/path DIRECTORY_PAGE_SIZE=20000; do
+            if env "$bad" NUM_SERVERS=3 python3 scripts/gen_compose.py 2>/dev/null; then
+              echo "generator accepted $bad with 3 servers" >&2
+              exit 1
+            fi
+          done
