@@ -21,7 +21,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
 
       # A clean interpreter, because `make dist` runs `python3 -m build` and so
       # needs build *importable*, not merely on PATH. pipx would isolate it in
@@ -29,7 +29,7 @@ jobs:
       # system python3 on this runner is externally managed, so `pip install`
       # into it is refused.
       - name: Set up python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
