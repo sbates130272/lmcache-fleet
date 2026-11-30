@@ -231,10 +231,11 @@ def counts(title, parts, x, y, w=3, h=4, desc=""):
 # here simply does not show, rather than appearing under its raw name.
 RUN_ROWS = [("fleet", "Fleet"), ("l1", "L1"), ("l2_local", "L2, Local to a Server"),
             ("l2_shared", "L2, Shared between Servers"), ("l2_sim", "L2 Simulation"),
-            ("aggregation", "Aggregation"), ("workload", "Workload"), ("image", "Image")]
+            ("events", "Cache Events"), ("aggregation", "Aggregation"),
+            ("workload", "Workload"), ("image", "Image")]
 
 
-def run_table(x, y, w=24, h=10):
+def run_table(x, y, w=24, h=11):
     """The run's settings as two columns: what, and how it is set.
 
     One instant sample in table form is a single row whose columns are the
@@ -317,20 +318,22 @@ panels = [
     # at negative values rather than renumbering everything under it.
     row("This Run", -40),
     run_table(0, -30),
-    health("Servers Up", 'count(up{job="lmcache-servers"} == 1) or vector(0)', "short", 0, -20,
-           steps((CRITICAL, None), (GOOD, 1)),
-           desc="MP servers Prometheus scraped successfully on its last pass. "
-                "Compare with the fleet size in the table above."),
-    health("Servers Down", 'count(up{job="lmcache-servers"} == 0) or vector(0)', "short", 3, -20,
-           steps((GOOD, None), (CRITICAL, 1)), mappings={0: "None"},
-           desc="MP servers whose last scrape failed: stopped, crashed, or too "
-                "busy to answer within the scrape timeout."),
+    counts("Servers",
+           [('count(up{job="lmcache-servers"} == 1) or vector(0)', "Up",
+             steps((CRITICAL, None), (GOOD, 1))),
+            ('count(up{job="lmcache-servers"} == 0) or vector(0)', "Down",
+             steps((GOOD, None), (CRITICAL, 1)))],
+           0, -20,
+           desc="MP servers Prometheus scraped successfully on its last pass, and "
+                "those it could not: stopped, crashed, or too busy to answer "
+                "within the scrape timeout. Compare with the fleet size in the "
+                "table above."),
     counts("Coordinators",
            [('count(up{job="lmcache-coordinator"} == 1) or vector(0)', "Up",
              steps((CRITICAL, None), (GOOD, 1))),
             ('count(up{job="lmcache-coordinator"} == 0) or vector(0)', "Down",
              steps((GOOD, None), (CRITICAL, 1)))],
-           6, -20,
+           3, -20,
            desc="How many coordinators Prometheus could scrape, and how many it "
                 "could not. Each tracks only the servers dealt to it, so one "
                 "down means that many servers' blocks are untracked, not that "
@@ -339,7 +342,7 @@ panels = [
                 "worst of them."),
     health("Coordinator Busy",
            "max(rate(lmcache_coordinator_event_loop_blocked_seconds_total[2m]))",
-           "percentunit", 9, -20,
+           "percentunit", 6, -20,
            steps((GOOD, None), (WARNING, 0.2), (CRITICAL, 0.5)),
            desc="Share of the last two minutes the busiest coordinator's event "
                 "loop was blocked. A coordinator is one process, and it decodes and applies cache "
@@ -347,12 +350,22 @@ panels = [
                 "while blocked it answers no heartbeat, event or directory "
                 "request. Past half, servers time out and drop events."),
     health("Event Delay",
-           "max(lmcache_coordinator_ingest_server_event_delivery_delay_seconds)", "s", 12, -20,
+           "max(lmcache_coordinator_ingest_server_event_delivery_delay_seconds)", "s", 9, -20,
            steps((GOOD, None), (WARNING, 3), (CRITICAL, 6)),
            desc="Longest time, across servers, between a cache event being "
                 "recorded and the coordinator applying it. Servers flush about "
                 "once a second and give a post two seconds, so a delay well past "
                 "that means posts are queueing behind a busy coordinator."),
+    health("Event Backlog",
+           "sum(lmcache_coordinator_kafka_unread_records) or vector(0)", "short", 12, -20,
+           steps((GOOD, None), (WARNING, 10000), (CRITICAL, 100000)), mappings={0: "None"},
+           desc="Event batches written to Kafka that coordinators have not read "
+                "yet, with EVENT_TRANSPORT=kafka. This is what an overloaded "
+                "coordinator does there instead of losing events: it falls "
+                "behind. A backlog that keeps growing means a coordinator "
+                "cannot keep up at all, and one older than the broker's "
+                "retention is lost after all. Always None over HTTP, where "
+                "nothing waits: see the next tile."),
     health("Events Dropped/s",
            "sum(rate(lmcache_coordinator_ingest_events_dropped_by_servers_total[2m]))", "short",
            15, -20, steps((GOOD, None), (CRITICAL, 0.001)), mappings={0: "None"},

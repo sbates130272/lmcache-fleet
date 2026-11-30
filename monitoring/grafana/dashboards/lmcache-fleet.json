@@ -76,7 +76,7 @@
         "uid": "lmcache-prom"
       },
       "gridPos": {
-        "h": 10,
+        "h": 11,
         "w": 24,
         "x": 0,
         "y": 1
@@ -144,6 +144,7 @@
               "l2_local": "L2, Local to a Server",
               "l2_shared": "L2, Shared between Servers",
               "l2_sim": "L2 Simulation",
+              "events": "Cache Events",
               "aggregation": "Aggregation",
               "workload": "Workload",
               "image": "Image"
@@ -155,9 +156,10 @@
               "l2_local": 3,
               "l2_shared": 4,
               "l2_sim": 5,
-              "aggregation": 6,
-              "workload": 7,
-              "image": 8
+              "events": 6,
+              "aggregation": 7,
+              "workload": 8,
+              "image": 9
             }
           }
         },
@@ -185,8 +187,8 @@
     {
       "id": 3,
       "type": "stat",
-      "title": "Servers Up",
-      "description": "MP servers Prometheus scraped successfully on its last pass. Compare with the fleet size in the table above.",
+      "title": "Servers",
+      "description": "MP servers Prometheus scraped successfully on its last pass, and those it could not: stopped, crashed, or too busy to answer within the scrape timeout. Compare with the fleet size in the table above.",
       "datasource": {
         "type": "prometheus",
         "uid": "lmcache-prom"
@@ -195,7 +197,7 @@
         "h": 4,
         "w": 3,
         "x": 0,
-        "y": 11
+        "y": 12
       },
       "fieldConfig": {
         "defaults": {
@@ -219,7 +221,56 @@
           },
           "mappings": []
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Up"
+            },
+            "properties": [
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "#dc3c3d",
+                      "value": null
+                    },
+                    {
+                      "color": "#0aac23",
+                      "value": 1
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Down"
+            },
+            "properties": [
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "#0aac23",
+                      "value": null
+                    },
+                    {
+                      "color": "#dc3c3d",
+                      "value": 1
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
       },
       "options": {
         "reduceOptions": {
@@ -229,8 +280,8 @@
           "fields": "",
           "values": false
         },
-        "orientation": "auto",
-        "textMode": "value",
+        "orientation": "vertical",
+        "textMode": "value_and_name",
         "colorMode": "background",
         "graphMode": "none",
         "justifyMode": "center"
@@ -243,87 +294,23 @@
             "uid": "lmcache-prom"
           },
           "expr": "count(up{job=\"lmcache-servers\"} == 1) or vector(0)",
-          "instant": true
-        }
-      ]
-    },
-    {
-      "id": 4,
-      "type": "stat",
-      "title": "Servers Down",
-      "description": "MP servers whose last scrape failed: stopped, crashed, or too busy to answer within the scrape timeout.",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "lmcache-prom"
-      },
-      "gridPos": {
-        "h": 4,
-        "w": 3,
-        "x": 3,
-        "y": 11
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "noValue": "no data",
-          "color": {
-            "mode": "thresholds"
-          },
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              {
-                "color": "#0aac23",
-                "value": null
-              },
-              {
-                "color": "#dc3c3d",
-                "value": 1
-              }
-            ]
-          },
-          "mappings": [
-            {
-              "type": "value",
-              "options": {
-                "0": {
-                  "text": "None",
-                  "index": 0
-                }
-              }
-            }
-          ]
+          "instant": true,
+          "legendFormat": "Up"
         },
-        "overrides": []
-      },
-      "options": {
-        "reduceOptions": {
-          "calcs": [
-            "lastNotNull"
-          ],
-          "fields": "",
-          "values": false
-        },
-        "orientation": "auto",
-        "textMode": "value",
-        "colorMode": "background",
-        "graphMode": "none",
-        "justifyMode": "center"
-      },
-      "targets": [
         {
-          "refId": "A",
+          "refId": "B",
           "datasource": {
             "type": "prometheus",
             "uid": "lmcache-prom"
           },
           "expr": "count(up{job=\"lmcache-servers\"} == 0) or vector(0)",
-          "instant": true
+          "instant": true,
+          "legendFormat": "Down"
         }
       ]
     },
     {
-      "id": 5,
+      "id": 4,
       "type": "stat",
       "title": "Coordinators",
       "description": "How many coordinators Prometheus could scrape, and how many it could not. Each tracks only the servers dealt to it, so one down means that many servers' blocks are untracked, not that the fleet is. A coordinator that is up can still be too slow to be useful: see the three tiles to the right, which show the worst of them.",
@@ -334,8 +321,8 @@
       "gridPos": {
         "h": 4,
         "w": 3,
-        "x": 6,
-        "y": 11
+        "x": 3,
+        "y": 12
       },
       "fieldConfig": {
         "defaults": {
@@ -448,7 +435,7 @@
       ]
     },
     {
-      "id": 6,
+      "id": 5,
       "type": "stat",
       "title": "Coordinator Busy",
       "description": "Share of the last two minutes the busiest coordinator's event loop was blocked. A coordinator is one process, and it decodes and applies cache events on that loop, so this is how close it is to its limit: while blocked it answers no heartbeat, event or directory request. Past half, servers time out and drop events.",
@@ -459,8 +446,8 @@
       "gridPos": {
         "h": 4,
         "w": 3,
-        "x": 9,
-        "y": 11
+        "x": 6,
+        "y": 12
       },
       "fieldConfig": {
         "defaults": {
@@ -517,7 +504,7 @@
       ]
     },
     {
-      "id": 7,
+      "id": 6,
       "type": "stat",
       "title": "Event Delay",
       "description": "Longest time, across servers, between a cache event being recorded and the coordinator applying it. Servers flush about once a second and give a post two seconds, so a delay well past that means posts are queueing behind a busy coordinator.",
@@ -528,8 +515,8 @@
       "gridPos": {
         "h": 4,
         "w": 3,
-        "x": 12,
-        "y": 11
+        "x": 9,
+        "y": 12
       },
       "fieldConfig": {
         "defaults": {
@@ -586,6 +573,85 @@
       ]
     },
     {
+      "id": 7,
+      "type": "stat",
+      "title": "Event Backlog",
+      "description": "Event batches written to Kafka that coordinators have not read yet, with EVENT_TRANSPORT=kafka. This is what an overloaded coordinator does there instead of losing events: it falls behind. A backlog that keeps growing means a coordinator cannot keep up at all, and one older than the broker's retention is lost after all. Always None over HTTP, where nothing waits: see the next tile.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "lmcache-prom"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 3,
+        "x": 12,
+        "y": 12
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "no data",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "#0aac23",
+                "value": null
+              },
+              {
+                "color": "#fbb315",
+                "value": 10000
+              },
+              {
+                "color": "#dc3c3d",
+                "value": 100000
+              }
+            ]
+          },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": {
+                  "text": "None",
+                  "index": 0
+                }
+              }
+            }
+          ]
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "orientation": "auto",
+        "textMode": "value",
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "center"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "lmcache-prom"
+          },
+          "expr": "sum(lmcache_coordinator_kafka_unread_records) or vector(0)",
+          "instant": true
+        }
+      ]
+    },
+    {
       "id": 8,
       "type": "stat",
       "title": "Events Dropped/s",
@@ -598,7 +664,7 @@
         "h": 4,
         "w": 3,
         "x": 15,
-        "y": 11
+        "y": 12
       },
       "fieldConfig": {
         "defaults": {
@@ -673,7 +739,7 @@
         "h": 4,
         "w": 3,
         "x": 18,
-        "y": 11
+        "y": 12
       },
       "fieldConfig": {
         "defaults": {
@@ -748,7 +814,7 @@
         "h": 4,
         "w": 3,
         "x": 21,
-        "y": 11
+        "y": 12
       },
       "fieldConfig": {
         "defaults": {
@@ -813,7 +879,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 15
+        "y": 16
       },
       "panels": []
     },
@@ -830,7 +896,7 @@
         "h": 4,
         "w": 4,
         "x": 0,
-        "y": 16
+        "y": 17
       },
       "fieldConfig": {
         "defaults": {
@@ -890,7 +956,7 @@
         "h": 4,
         "w": 4,
         "x": 4,
-        "y": 16
+        "y": 17
       },
       "fieldConfig": {
         "defaults": {
@@ -950,7 +1016,7 @@
         "h": 4,
         "w": 4,
         "x": 8,
-        "y": 16
+        "y": 17
       },
       "fieldConfig": {
         "defaults": {
@@ -1010,7 +1076,7 @@
         "h": 4,
         "w": 4,
         "x": 12,
-        "y": 16
+        "y": 17
       },
       "fieldConfig": {
         "defaults": {
@@ -1070,7 +1136,7 @@
         "h": 4,
         "w": 4,
         "x": 16,
-        "y": 16
+        "y": 17
       },
       "fieldConfig": {
         "defaults": {
@@ -1195,7 +1261,7 @@
         "h": 4,
         "w": 4,
         "x": 20,
-        "y": 16
+        "y": 17
       },
       "fieldConfig": {
         "defaults": {
@@ -1264,7 +1330,7 @@
         "h": 11,
         "w": 12,
         "x": 0,
-        "y": 20
+        "y": 21
       },
       "fieldConfig": {
         "defaults": {
@@ -1449,7 +1515,7 @@
         "h": 11,
         "w": 12,
         "x": 12,
-        "y": 20
+        "y": 21
       },
       "fieldConfig": {
         "defaults": {
@@ -1579,7 +1645,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 31
+        "y": 32
       },
       "panels": []
     },
@@ -1596,7 +1662,7 @@
         "h": 4,
         "w": 6,
         "x": 0,
-        "y": 32
+        "y": 33
       },
       "fieldConfig": {
         "defaults": {
@@ -1656,7 +1722,7 @@
         "h": 4,
         "w": 6,
         "x": 6,
-        "y": 32
+        "y": 33
       },
       "fieldConfig": {
         "defaults": {
@@ -1716,7 +1782,7 @@
         "h": 4,
         "w": 6,
         "x": 12,
-        "y": 32
+        "y": 33
       },
       "fieldConfig": {
         "defaults": {
@@ -1776,7 +1842,7 @@
         "h": 4,
         "w": 6,
         "x": 18,
-        "y": 32
+        "y": 33
       },
       "fieldConfig": {
         "defaults": {
@@ -1836,7 +1902,7 @@
         "h": 11,
         "w": 12,
         "x": 0,
-        "y": 36
+        "y": 37
       },
       "fieldConfig": {
         "defaults": {
@@ -1953,7 +2019,7 @@
         "h": 11,
         "w": 12,
         "x": 12,
-        "y": 36
+        "y": 37
       },
       "fieldConfig": {
         "defaults": {
@@ -2070,7 +2136,7 @@
         "h": 11,
         "w": 12,
         "x": 0,
-        "y": 47
+        "y": 48
       },
       "fieldConfig": {
         "defaults": {
@@ -2264,7 +2330,7 @@
         "h": 11,
         "w": 12,
         "x": 12,
-        "y": 47
+        "y": 48
       },
       "fieldConfig": {
         "defaults": {
@@ -2458,7 +2524,7 @@
         "h": 11,
         "w": 12,
         "x": 0,
-        "y": 58
+        "y": 59
       },
       "fieldConfig": {
         "defaults": {
@@ -2652,7 +2718,7 @@
         "h": 11,
         "w": 12,
         "x": 12,
-        "y": 58
+        "y": 59
       },
       "fieldConfig": {
         "defaults": {
@@ -2863,7 +2929,7 @@
         "h": 11,
         "w": 12,
         "x": 0,
-        "y": 69
+        "y": 70
       },
       "fieldConfig": {
         "defaults": {
@@ -3057,7 +3123,7 @@
         "h": 11,
         "w": 12,
         "x": 0,
-        "y": 80
+        "y": 81
       },
       "fieldConfig": {
         "defaults": {
@@ -3251,7 +3317,7 @@
         "h": 11,
         "w": 12,
         "x": 12,
-        "y": 69
+        "y": 70
       },
       "fieldConfig": {
         "defaults": {
@@ -3445,7 +3511,7 @@
         "h": 11,
         "w": 12,
         "x": 12,
-        "y": 80
+        "y": 81
       },
       "fieldConfig": {
         "defaults": {
@@ -3558,7 +3624,7 @@
         "h": 11,
         "w": 12,
         "x": 0,
-        "y": 91
+        "y": 92
       },
       "fieldConfig": {
         "defaults": {
@@ -3752,7 +3818,7 @@
         "h": 11,
         "w": 12,
         "x": 12,
-        "y": 91
+        "y": 92
       },
       "fieldConfig": {
         "defaults": {
@@ -3942,7 +4008,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 102
+        "y": 103
       },
       "panels": []
     },
@@ -3959,7 +4025,7 @@
         "h": 11,
         "w": 12,
         "x": 0,
-        "y": 103
+        "y": 104
       },
       "fieldConfig": {
         "defaults": {
@@ -4153,7 +4219,7 @@
         "h": 11,
         "w": 12,
         "x": 12,
-        "y": 103
+        "y": 104
       },
       "fieldConfig": {
         "defaults": {
@@ -4347,7 +4413,7 @@
         "h": 11,
         "w": 12,
         "x": 0,
-        "y": 114
+        "y": 115
       },
       "fieldConfig": {
         "defaults": {
@@ -4584,7 +4650,7 @@
         "h": 11,
         "w": 12,
         "x": 12,
-        "y": 114
+        "y": 115
       },
       "fieldConfig": {
         "defaults": {
@@ -4721,7 +4787,7 @@
         "h": 11,
         "w": 12,
         "x": 0,
-        "y": 125
+        "y": 126
       },
       "options": {
         "calculate": false,
@@ -4784,7 +4850,7 @@
         "h": 11,
         "w": 12,
         "x": 12,
-        "y": 125
+        "y": 126
       },
       "fieldConfig": {
         "defaults": {
@@ -5021,7 +5087,7 @@
         "h": 11,
         "w": 12,
         "x": 0,
-        "y": 136
+        "y": 137
       },
       "fieldConfig": {
         "defaults": {
@@ -5215,7 +5281,7 @@
         "h": 11,
         "w": 12,
         "x": 12,
-        "y": 136
+        "y": 137
       },
       "fieldConfig": {
         "defaults": {
@@ -5356,7 +5422,7 @@
         "h": 11,
         "w": 12,
         "x": 0,
-        "y": 147
+        "y": 148
       },
       "fieldConfig": {
         "defaults": {
@@ -5517,7 +5583,7 @@
         "h": 11,
         "w": 12,
         "x": 12,
-        "y": 147
+        "y": 148
       },
       "fieldConfig": {
         "defaults": {
@@ -5706,7 +5772,7 @@
         "h": 11,
         "w": 12,
         "x": 0,
-        "y": 158
+        "y": 159
       },
       "fieldConfig": {
         "defaults": {
@@ -5900,7 +5966,7 @@
         "h": 12,
         "w": 24,
         "x": 0,
-        "y": 169
+        "y": 170
       },
       "fieldConfig": {
         "defaults": {
@@ -6071,7 +6137,7 @@
         "h": 11,
         "w": 12,
         "x": 12,
-        "y": 158
+        "y": 159
       },
       "fieldConfig": {
         "defaults": {

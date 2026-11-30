@@ -37,11 +37,15 @@ ENV_DOCS = {
     "NUM_SERVERS": ("Fleet", "number of MP servers"),
     "NUM_COORD": ("Fleet", "coordinators the servers are dealt across; each tracks only its own"),
     "COORD_EVENT_FLUSH_INTERVAL": ("Fleet", "seconds between a server's cache-event posts; unset = LMCache's 1"),
+    "EVENT_TRANSPORT": ("Fleet", "how cache events reach a coordinator: http (lossy when it is slow) or kafka"),
+    "KAFKA_IMAGE": ("Fleet", "Kafka broker image, used with EVENT_TRANSPORT=kafka"),
+    "KAFKA_RETENTION_MINUTES": ("Fleet", "how long the broker keeps events: a coordinator's catch-up window"),
     "KV_EVENT_LOG_SIZE": ("Fleet", "records each server keeps for KV-event subscribers; 0 = channel off"),
     "LMCACHE_IMAGE": ("Fleet", "image for coordinator, servers and stimulators"),
     "CHUNK_SIZE": ("Fleet", "chunk size; must match across servers and coordinator"),
     "L1_GIB": ("Fleet", "per-server L1 DRAM tier size in GiB"),
     "EVICT_WATERMARK": ("Fleet", "L1 fraction that triggers the L2 spill"),
+    "EVICT_RATIO": ("Fleet", "fraction of L1 evicted each time that triggers"),
     "SHM_SIZE": ("Fleet", "/dev/shm per server and stimulator"),
     "COORD_PORT": ("Fleet", "host port of the first coordinator; the rest follow it"),
     "HTTP_BASE": ("Fleet", "first host port for the servers' HTTP APIs"),
@@ -322,6 +326,11 @@ COORD_PORT   = int(os.environ.get("COORD_PORT", "9300")) # host 127.0.0.1 port f
 COORD_NET_PORT = 9300
 HTTP_BASE    = int(os.environ.get("HTTP_BASE", "8181")) # host ports: 8181, 8182, ...
 EVICT_WATERMARK = os.environ.get("EVICT_WATERMARK", "0.8")
+# Fraction of L1 evicted each time the watermark is crossed. LMCache's default;
+# named here because the size of one eviction is the size of one cache event.
+EVICT_RATIO = float(os.environ.get("EVICT_RATIO", "0.2"))
+if not 0 < EVICT_RATIO <= 1:
+    sys.exit(f"EVICT_RATIO={EVICT_RATIO:g} must be in (0, 1]")
 SHM_SIZE = os.environ.get("SHM_SIZE", "512m")
 
 # Two things a server keeps in memory for the sake of whoever tracks its blocks,
@@ -337,9 +346,66 @@ KV_EVENT_LOG_SIZE = int(os.environ.get("KV_EVENT_LOG_SIZE", "0"))
 # How often a server posts its cache events to its coordinator. Unset leaves
 # LMCache's own default of one second.
 COORD_EVENT_FLUSH_INTERVAL = os.environ.get("COORD_EVENT_FLUSH_INTERVAL", "")
-SERVER_EVENT_FLAGS = f"      --kv-event-log-size {KV_EVENT_LOG_SIZE}\n" + (
-    f"      --coordinator-event-flush-interval {float(COORD_EVENT_FLUSH_INTERVAL):g}\n"
-    if COORD_EVENT_FLUSH_INTERVAL else "")
+# How cache events get from a server to its coordinator.
+#
+#   http   a post about once a second, given two seconds and never retried. A
+#          coordinator that is slow for any reason -- applying events, a garbage
+#          collection, someone paging its directory -- costs the events posted
+#          meanwhile, and the server's view stays incomplete from then on.
+#   kafka  servers produce to a topic and the coordinator reads it on a thread
+#          of its own. A slow coordinator falls behind and catches up; nothing
+#          is dropped. Frozen for 30 s on four servers, an http coordinator
+#          ended with 2,212 of 2,400 L2 placements and a kafka one with all of
+#          them.
+#
+# One topic per coordinator, so each reads only its own servers' events. LMCache
+# can instead split one topic between coordinators in a consumer group, but the
+# split follows Kafka's partitioning rather than who registered where, and a
+# coordinator ends up holding placements for servers it has never heard of.
+EVENT_TRANSPORT = os.environ.get("EVENT_TRANSPORT", "http")
+if EVENT_TRANSPORT not in ("http", "kafka"):
+    sys.exit(f"EVENT_TRANSPORT={EVENT_TRANSPORT!r} must be http or kafka")
+KAFKA = EVENT_TRANSPORT == "kafka"
+KAFKA_IMAGE = os.environ.get("KAFKA_IMAGE", "apache/kafka:latest")
+# How long the broker keeps events. They are only ever read once, moments after
+# they are written, so this is how long a coordinator can be away and still
+# catch up -- and what bounds the disk: a hundred servers replaying agent
+# traces write gigabytes of events an hour.
+KAFKA_RETENTION_MINUTES = float(os.environ.get("KAFKA_RETENTION_MINUTES", "30"))
+_KAFKA_SITE = "/opt/lmcache-fleet/kafka-site"
+_KAFKA_SITE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                               "data", "kafka-site")
+if KAFKA and not os.path.isdir(os.path.join(_KAFKA_SITE_DIR, "confluent_kafka")):
+    # The image carries no Kafka client. LMCache needs confluent-kafka below
+    # 2.16: with 2.16 the coordinator's /metrics handler blocks its event loop
+    # for good on the first scrape.
+    sys.exit("EVENT_TRANSPORT=kafka needs the Kafka client under data/kafka-site: "
+             "run `make kafka-deps` (or `make up`, which does)")
+KAFKA_MOUNT = (f"      - ../data/kafka-site:{_KAFKA_SITE}:ro   # confluent-kafka, see make kafka-deps\n"
+               if KAFKA else "")
+
+
+def kafka_topic(k):
+    return f"lmcache-cache-events-{k}"
+
+
+def server_event_flags(i):
+    """The event flags of server i: what it keeps, how often and where it sends."""
+    return (f"      --kv-event-log-size {KV_EVENT_LOG_SIZE}\n"
+            + (f"      --coordinator-event-flush-interval {float(COORD_EVENT_FLUSH_INTERVAL):g}\n"
+               if COORD_EVENT_FLUSH_INTERVAL else "")
+            + (f"      --coordinator-event-transport kafka\n"
+               f"      --coordinator-kafka-bootstrap-servers kafka:9092\n"
+               f"      --coordinator-kafka-topic {kafka_topic(coord_of(i))}\n" if KAFKA else ""))
+
+
+def coordinator_event_flags(k):
+    """Where coordinator k reads events from. Its own consumer group, so no
+    other coordinator can be handed a share of its topic."""
+    return (f"      --event-transport kafka\n"
+            f"      --kafka-bootstrap-servers kafka:9092\n"
+            f"      --kafka-topic {kafka_topic(k)}\n"
+            f"      --kafka-group-id lmcache-{coord_name(k)}\n" if KAFKA else "")
 
 # Run every container as the invoking user so files written to the L2 bind
 # mounts are owned by us, not by whatever uid the image happens to default to.
@@ -581,7 +647,7 @@ COORD_CHECKPOINT_INTERVAL = os.environ.get("COORD_CHECKPOINT_INTERVAL", "60")
 QUIET_ACCESS_LOG = os.environ.get("QUIET_ACCESS_LOG", "1")
 _QUIET_MOUNT = "/opt/lmcache-fleet/quiet"
 _PYTHONPATH = ([_QUIET_MOUNT] if QUIET_ACCESS_LOG not in ("0", "", "false", "no") else []) \
-    + ([PLUGIN_PYTHONPATH] if L2_PLUGIN else [])
+    + ([PLUGIN_PYTHONPATH] if L2_PLUGIN else []) + ([_KAFKA_SITE] if KAFKA else [])
 # Mounted on every lmcache container; only the HTTP servers have an access log
 # to quieten, but the path has to exist wherever PYTHONPATH names it.
 QUIET_MOUNT = (f"      - ../docker/quiet:{_QUIET_MOUNT}:ro      # access-log filter\n"
@@ -595,7 +661,8 @@ def _coord_volumes(k):
     state = (f"      - ../data/{coord_name(k)}:/state            "
              "# checkpointed key directory, pins and quotas\n"
              if COORD_CHECKPOINT else "")
-    return f"    volumes:\n{QUIET_MOUNT}{state}" if QUIET_MOUNT + state else ""
+    mounts = QUIET_MOUNT + KAFKA_MOUNT + state
+    return f"    volumes:\n{mounts}" if mounts else ""
 
 
 COORD_FLAGS = (f"      --checkpoint-path /state/checkpoint.json\n"
@@ -604,7 +671,8 @@ COORD_FLAGS = (f"      --checkpoint-path /state/checkpoint.json\n"
                if COORD_CHECKPOINT else "")
 # The coordinator loads no plugins, so it gets the quiet path only rather than
 # a PYTHONPATH naming a plugins mount it does not have.
-COORD_ENV = f"      PYTHONPATH: {_QUIET_MOUNT}\n" if QUIET_MOUNT else ""
+_coord_path = ([_QUIET_MOUNT] if QUIET_MOUNT else []) + ([_KAFKA_SITE] if KAFKA else [])
+COORD_ENV = f"      PYTHONPATH: {':'.join(_coord_path)}\n" if _coord_path else ""
 L2_ENV = PY_ENV
 L2_PLUGIN_MOUNT = (f"      - ../plugins:{_PLUGIN_MOUNT}:ro           # out-of-tree L2 adapters\n"
                    if L2_PLUGIN else "")
@@ -804,6 +872,9 @@ RUN_INFO = {
         f"{len(AGGREGATORS)} aggregator{'s' if len(AGGREGATORS) != 1 else ''} in "
         f"{AGG_LEVELS} level{'s' if AGG_LEVELS != 1 else ''} above the coordinators"
         + (f", {AGG_FANOUT} children each" if AGG_FANOUT else "")),
+    "events": (f"Kafka, one topic per coordinator, kept {KAFKA_RETENTION_MINUTES:g} minutes: "
+               "a late coordinator catches up" if KAFKA else
+               "HTTP posts from each server about once a second: one that times out is dropped"),
     "workload": _workload,
     "image": IMAGE,
 }
@@ -831,7 +902,7 @@ for i in range(1, NUM_SERVERS + 1):
     ports:
       - "127.0.0.1:{HTTP_BASE + i - 1}:8080"   # HTTP API on host for /status, /cache/objects
     volumes:
-{l2_volumes}{L2_PLUGIN_MOUNT}{QUIET_MOUNT}    healthcheck:
+{l2_volumes}{L2_PLUGIN_MOUNT}{QUIET_MOUNT}{KAFKA_MOUNT}    healthcheck:
       test: ["CMD", "/opt/venv/bin/python", "-c",
              "import urllib.request;urllib.request.urlopen('http://localhost:8080/healthcheck',timeout=2)"]
       interval: 5s
@@ -846,12 +917,13 @@ for i in range(1, NUM_SERVERS + 1):
       --l1-size-gb {L1_GIB}
       --eviction-policy LRU
       --eviction-trigger-watermark {EVICT_WATERMARK}
+      --eviction-ratio {EVICT_RATIO:g}
       --supported-transfer-mode auto
       --shm-name fleet{i} --no-l1-use-lazy
       --coordinator-url http://{coord_name(coord_of(i))}:{COORD_NET_PORT}
       --coordinator-advertise-ip {name}
       --coordinator-event-reporting
-{SERVER_EVENT_FLAGS}{l2_flags}
+{server_event_flags(i)}{l2_flags}
 """)
 
     # Everything a client of server i needs, whichever operation it runs.
@@ -932,7 +1004,7 @@ coordinators = "\n".join(f"""  {coord_name(k)}:
       --host 0.0.0.0 --port {COORD_NET_PORT}
       --chunk-size {CHUNK_SIZE}
       --instance-timeout 30
-{COORD_FLAGS}""" for k in range(1, NUM_COORD + 1))
+{coordinator_event_flags(k)}{COORD_FLAGS}""" for k in range(1, NUM_COORD + 1))
 
 
 # The filter in a fleet summary is one size at every level, because filters
@@ -971,6 +1043,35 @@ aggregators = "\n".join(f"""  {name}:
     command: ["python", "-u", "/exporter/fleet_aggregator.py"]
 """ for name, level, children, root in AGGREGATORS)
 
+# One broker, in KRaft mode, with nothing kept beyond the container: events are
+# read once and a run's are worth nothing to the next. It runs as the image's
+# own user -- unlike everything else here it writes inside its container, and
+# does not start as an arbitrary uid.
+kafka_service = f"""  kafka:
+    image: {KAFKA_IMAGE}
+    hostname: kafka
+{f"    cgroup_parent: {CGROUP_PARENT}" + chr(10) if CGROUP_PARENT else ""}    networks: [fleet]
+    environment:
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_NUM_PARTITIONS: "4"
+      # Token ids as JSON compress several times over, and segments small
+      # enough that retention has something to delete.
+      KAFKA_COMPRESSION_TYPE: lz4
+      KAFKA_LOG_RETENTION_MS: "{int(KAFKA_RETENTION_MINUTES * 60000)}"
+      KAFKA_LOG_SEGMENT_BYTES: "134217728"
+      KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS: "60000"
+
+""" if KAFKA else ""
+
 compose = f"""# Generated by gen_compose.py — LMCache Fleet Demo (v0.5.8)
 # {NUM_SERVERS} MP servers (L1 DRAM + L2 fs) + {NUM_COORD} coordinator(s) + {NUM_SERVERS} stimulators.
 # Containers run as uid:gid {RUN_UID}:{RUN_GID}; project "{PROJECT}" scopes the network.
@@ -983,7 +1084,7 @@ networks:
     driver: bridge
 
 services:
-{coordinators}
+{kafka_service}{coordinators}
 
   prometheus:
     image: {PROM_IMAGE}
@@ -1189,6 +1290,33 @@ if L2_SHARED != "0":
     print(f"L2 sharing: {SHARE_GROUPS} shared director{'y' if SHARE_GROUPS == 1 else 'ies'}: "
           + "; ".join(f"l2-shared-{g} <- servers {','.join(map(str, m))}"
                       for g, m in sorted(_groups.items())))
+# One eviction is one cache event: a server reports every key it evicted in a
+# single batch, and over Kafka a batch is a message. The client LMCache builds
+# refuses a message over 1 MB, with no flag to raise that, and drops the rest of
+# the flush with it -- so a tier that evicts thousands of keys at once punches a
+# hole in its coordinator's view every time it does. Measured: 3,900 keys in one
+# eviction was refused; a batch costs about 270 bytes a key.
+def _chunk_bytes(shape):
+    """Bytes of KV in one chunk under a bench shape spec."""
+    dims, dtype, layers = shape.split(":")
+    n_kv, _blocks, _tokens, heads, width = (int(v) for v in dims.strip("()").split(","))
+    return n_kv * heads * width * int(re.sub(r"\D", "", dtype)) // 8 * int(layers) * CHUNK_SIZE
+
+
+if KAFKA:
+    _chunk = _chunk_bytes(TRACE_SHAPE if TRACE else SHAPE_SPEC)
+    for _tier, _gib, _ratio, _knob in (
+            ("L1", L1_GIB, EVICT_RATIO, "EVICT_RATIO"),
+            ("local L2", L2_CAPACITY_GIB if L2_SHARED != "only" else 0, L2_EVICT_RATIO,
+             "L2_EVICT_RATIO"),
+            ("shared L2", L2_SHARED_CAPACITY_GIB if L2_SHARED != "0" else 0, L2_EVICT_RATIO,
+             "L2_EVICT_RATIO")):
+        _keys = _gib * 1024**3 * _ratio / _chunk
+        if _keys * 270 > 900_000:
+            print(f"WARNING: one {_tier} eviction is about {_keys:,.0f} keys, a "
+                  f"{_keys * 270 / 1e6:.1f} MB cache event, and Kafka messages stop at 1 MB: "
+                  f"the event will be refused and dropped. {_knob}="
+                  f"{900_000 / 270 * _chunk / (_gib * 1024**3):.2g} or less keeps it under.")
 if TRACE:
     print(f"trace: {TRACE}, route={TRACE_ROUTE}, {TRACE_LANES} lanes, "
           f"speedup {TRACE_SPEEDUP:g}, logs in data/trace-runs/{TRACE_RUN}/")

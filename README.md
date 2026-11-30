@@ -497,10 +497,39 @@ between them. But the split follows Kafka's partitioning, not which
 coordinator a server registered with, so a coordinator ends up holding
 placements for servers it has never heard of; and each coordinator still holds
 only its share, with nothing above it. Kafka fixes loss. It does not add the
-view across coordinators, which is what the aggregators are for. Nothing here
-generates a Kafka fleet yet; note that LMCache needs `confluent-kafka<2.16`,
-and with 2.16.2 the coordinator's `/metrics` handler blocks its event loop for
-good on the first scrape.
+view across coordinators, which is what the aggregators are for.
+
+```bash
+L2_DEDUP=1 NUM_COORD=2 EVENT_TRANSPORT=kafka make up NUM=20
+```
+
+`EVENT_TRANSPORT=kafka` adds one broker and gives every coordinator a topic of
+its own, which its servers produce to and it alone reads, so the pods stay
+what `NUM_COORD` made them. `make up` installs the client LMCache needs under
+`data/kafka-site` first (`make kafka-deps`): the image carries none, and it is
+pinned below 2.16 as LMCache pins it, because with 2.16.2 the coordinator's
+`/metrics` handler blocks its event loop for good on the first scrape. The
+broker keeps events for `KAFKA_RETENTION_MINUTES` (30) and nothing outlives
+its container. That is how long a coordinator can be away and still catch up,
+and what bounds the disk. On the dashboard, "Event Backlog" is what an
+overloaded coordinator does here instead of dropping events.
+
+One thing still loses events over Kafka, and gen_compose warns when a
+configuration would do it. A server reports every key of one eviction in a
+single batch, a batch is one Kafka message, and the client LMCache builds
+refuses a message over 1 MB — with no flag to raise that — and drops the rest
+of the flush along with it. At about 270 bytes a key that is some 3,500 keys:
+an L2 of 0.3 GiB in 8 KiB chunks evicting the default 20% at a time is 7,900.
+`L2_EVICT_RATIO` (and `EVICT_RATIO` for L1) set how much goes at once.
+
+Measured on 20 servers under 2 coordinators, replaying agent traces at three
+times real time for 26 minutes, 101,441 requests: each coordinator applied
+about 200 batches a second with at most 401 waiting, held 306,000 keys, and
+saw 343,000 L2 evictions, with `L2_EVICT_RATIO=0.05`. Nothing dropped, nothing
+missing, no server with a gap in its view. The same run at the default ratio
+lost 216,000 events from the first L2 eviction on; over HTTP, ten servers to a
+coordinator at a third of that rate were dropping about 1,000 events a second
+once each directory passed 150,000 keys.
 
 ## Monitoring the Fleet
 
