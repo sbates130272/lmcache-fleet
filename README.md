@@ -125,6 +125,22 @@ L2 latency can be modelled too, with or without dedup:
 `L2_READ_DELAY_MS`, `L2_WRITE_DELAY_MS`, their `_PER_MB` variants, and
 `L2_DELAY_JITTER`. `L2_LINK_MODE=symlink` makes the sharing visible in `ls -l`.
 
+**Where the files go.** Almost no disk space is not the same as almost no
+disk work. Every block is still a create, a rename and a link, twice over with
+a shared tier, and an eviction is as many deletes: 80 servers replaying agent
+traces saturated a SATA SSD within three hours, after which the disk set the
+fleet's pace (55% of the trace's) and in the end starved everything else on
+it. `L2_DATA_DIR` puts the L2 directories somewhere else, as an absolute path;
+under dedup they are a few GB of links, so RAM is the obvious place:
+
+```bash
+L2_DEDUP=1 L2_DATA_DIR=/dev/shm/lmcache-l2 make up NUM=4
+```
+
+A tier's speed is then whatever the delays below say it is, which is where a
+model of it belongs. `make clean` empties the directory, given the same
+variable; without it the links stay in memory.
+
 **What is fake.** An L2 read returns the shared block, not the KV stored under
 that key. The store path, key directory, eviction, and L2 traffic are all real;
 L2 *contents* are not. `gen_compose.py` therefore drops the stimulators' `--url`

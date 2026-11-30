@@ -77,6 +77,7 @@ ENV_DOCS = {
     "L2_EVICT_WATERMARK": ("L2 simulation", "L2 usage fraction that triggers eviction"),
     "L2_EVICT_RATIO": ("L2 simulation", "fraction of L2 evicted each time it triggers"),
 
+    "L2_DATA_DIR": ("L2 simulation", "absolute host directory for the L2 files, e.g. /dev/shm/lmcache-l2; unset = data/"),
     "L2_SHARED": ("L2 sharing", "0 = each server its own L2; 1 = add a tier the servers share; only = shared tier alone"),
     "SHARE_GROUPS": ("L2 sharing", "shared directories the servers are dealt across: 1 = all share one, NUM_SERVERS = none do"),
     "L2_SHARED_CAPACITY_GIB": ("L2 sharing", "shared-tier capacity in logical GiB, counted per server; 0 = unbounded"),
@@ -528,6 +529,20 @@ if not 0 < L2_EVICT_RATIO <= 1:
 #                 across them in turn, so 1 means the whole fleet shares one,
 #                 and NUM_SERVERS means nobody shares anything -- the sweep
 #                 from one to the other is how sharing is varied.
+# Where the L2 directories live on the host. Unset, under data/ with the rest
+# of a run's state. Under dedup the L2 simulator turns every stored block into
+# a link, and a fleet of any size then asks the filesystem for thousands of
+# creates, renames, links and deletes a second: 80 servers saturated a SATA SSD
+# within three hours, and from then on the disk, not LMCache, set the fleet's
+# pace and eventually starved everything else on it. The contents are a few GB
+# of links, so a RAM-backed directory such as /dev/shm/lmcache-l2 holds them
+# easily; tier latency then comes from the simulator's delays, which is where a
+# model of a tier's speed belongs. An absolute path, bind-mounted as it is:
+# some nodes refuse a symlink as a bind source.
+L2_DATA_DIR = os.environ.get("L2_DATA_DIR", "").rstrip("/")
+if L2_DATA_DIR and not os.path.isabs(L2_DATA_DIR):
+    sys.exit(f"L2_DATA_DIR={L2_DATA_DIR!r} must be an absolute path")
+_L2_MOUNT_ROOT = L2_DATA_DIR or "../data"
 L2_SHARED = os.environ.get("L2_SHARED", "0")
 if L2_SHARED in ("", "false", "no"):
     L2_SHARED = "0"
@@ -875,6 +890,7 @@ RUN_INFO = {
     "events": (f"Kafka, one topic per coordinator, kept {KAFKA_RETENTION_MINUTES:g} minutes: "
                "a late coordinator catches up" if KAFKA else
                "HTTP posts from each server about once a second: one that times out is dropped"),
+    "l2_files": (f"under {L2_DATA_DIR}" if L2_DATA_DIR else "under data/, on the run's own disk"),
     "workload": _workload,
     "image": IMAGE,
 }
@@ -888,10 +904,10 @@ for i in range(1, NUM_SERVERS + 1):
         for spec in l2_adapters(i))
     l2_volumes = ""
     if L2_SHARED != "only":
-        l2_volumes += (f"      - ../data/l2-server-{i}:/data/l2"
+        l2_volumes += (f"      - {_L2_MOUNT_ROOT}/l2-server-{i}:/data/l2"
                        "              # this server's own L2\n")
     if L2_SHARED != "0":
-        l2_volumes += (f"      - ../data/l2-shared-{share_group(i)}:/data/l2-shared"
+        l2_volumes += (f"      - {_L2_MOUNT_ROOT}/l2-shared-{share_group(i)}:/data/l2-shared"
                        "       # the L2 its share group has in common\n")
     servers.append(f"""  {name}:
     image: {IMAGE}
@@ -1201,9 +1217,10 @@ here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # invoking user by default, so owner-only write is enough; only fall back to
 # world-writable when RUN_UID has been overridden to someone else.
 BIND_MODE = 0o755 if str(os.getuid()) == RUN_UID else 0o777
-for sub in (([f"l2-server-{i}" for i in range(1, NUM_SERVERS + 1)]
+_l2_root = L2_DATA_DIR or os.path.join(here, "data")
+for sub in (([os.path.join(_l2_root, f"l2-server-{i}") for i in range(1, NUM_SERVERS + 1)]
              if L2_SHARED != "only" else [])
-            + ([f"l2-shared-{g}" for g in range(1, SHARE_GROUPS + 1)]
+            + ([os.path.join(_l2_root, f"l2-shared-{g}") for g in range(1, SHARE_GROUPS + 1)]
                if L2_SHARED != "0" else [])
             + ([os.path.join("trace-runs", TRACE_RUN)] if TRACE else [])
             + ["prometheus", "grafana"]

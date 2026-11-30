@@ -76,7 +76,7 @@
         "uid": "lmcache-prom"
       },
       "gridPos": {
-        "h": 11,
+        "h": 12,
         "w": 24,
         "x": 0,
         "y": 1
@@ -144,6 +144,7 @@
               "l2_local": "L2, Local to a Server",
               "l2_shared": "L2, Shared between Servers",
               "l2_sim": "L2 Simulation",
+              "l2_files": "L2 Files",
               "events": "Cache Events",
               "aggregation": "Aggregation",
               "workload": "Workload",
@@ -156,10 +157,11 @@
               "l2_local": 3,
               "l2_shared": 4,
               "l2_sim": 5,
-              "events": 6,
-              "aggregation": 7,
-              "workload": 8,
-              "image": 9
+              "l2_files": 6,
+              "events": 7,
+              "aggregation": 8,
+              "workload": 9,
+              "image": 10
             }
           }
         },
@@ -197,7 +199,7 @@
         "h": 4,
         "w": 3,
         "x": 0,
-        "y": 12
+        "y": 13
       },
       "fieldConfig": {
         "defaults": {
@@ -322,7 +324,7 @@
         "h": 4,
         "w": 3,
         "x": 3,
-        "y": 12
+        "y": 13
       },
       "fieldConfig": {
         "defaults": {
@@ -447,7 +449,7 @@
         "h": 4,
         "w": 3,
         "x": 6,
-        "y": 12
+        "y": 13
       },
       "fieldConfig": {
         "defaults": {
@@ -516,7 +518,7 @@
         "h": 4,
         "w": 3,
         "x": 9,
-        "y": 12
+        "y": 13
       },
       "fieldConfig": {
         "defaults": {
@@ -585,7 +587,7 @@
         "h": 4,
         "w": 3,
         "x": 12,
-        "y": 12
+        "y": 13
       },
       "fieldConfig": {
         "defaults": {
@@ -664,7 +666,7 @@
         "h": 4,
         "w": 3,
         "x": 15,
-        "y": 12
+        "y": 13
       },
       "fieldConfig": {
         "defaults": {
@@ -739,7 +741,7 @@
         "h": 4,
         "w": 3,
         "x": 18,
-        "y": 12
+        "y": 13
       },
       "fieldConfig": {
         "defaults": {
@@ -814,7 +816,7 @@
         "h": 4,
         "w": 3,
         "x": 21,
-        "y": 12
+        "y": 13
       },
       "fieldConfig": {
         "defaults": {
@@ -879,7 +881,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 16
+        "y": 17
       },
       "panels": []
     },
@@ -896,7 +898,7 @@
         "h": 4,
         "w": 4,
         "x": 0,
-        "y": 17
+        "y": 18
       },
       "fieldConfig": {
         "defaults": {
@@ -956,7 +958,7 @@
         "h": 4,
         "w": 4,
         "x": 4,
-        "y": 17
+        "y": 18
       },
       "fieldConfig": {
         "defaults": {
@@ -1016,7 +1018,7 @@
         "h": 4,
         "w": 4,
         "x": 8,
-        "y": 17
+        "y": 18
       },
       "fieldConfig": {
         "defaults": {
@@ -1076,7 +1078,7 @@
         "h": 4,
         "w": 4,
         "x": 12,
-        "y": 17
+        "y": 18
       },
       "fieldConfig": {
         "defaults": {
@@ -1136,7 +1138,7 @@
         "h": 4,
         "w": 4,
         "x": 16,
-        "y": 17
+        "y": 18
       },
       "fieldConfig": {
         "defaults": {
@@ -1261,7 +1263,7 @@
         "h": 4,
         "w": 4,
         "x": 20,
-        "y": 17
+        "y": 18
       },
       "fieldConfig": {
         "defaults": {
@@ -1330,7 +1332,7 @@
         "h": 11,
         "w": 12,
         "x": 0,
-        "y": 21
+        "y": 22
       },
       "fieldConfig": {
         "defaults": {
@@ -1515,7 +1517,7 @@
         "h": 11,
         "w": 12,
         "x": 12,
-        "y": 21
+        "y": 22
       },
       "fieldConfig": {
         "defaults": {
@@ -1645,7 +1647,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 32
+        "y": 33
       },
       "panels": []
     },
@@ -1662,7 +1664,7 @@
         "h": 4,
         "w": 6,
         "x": 0,
-        "y": 33
+        "y": 34
       },
       "fieldConfig": {
         "defaults": {
@@ -1722,7 +1724,7 @@
         "h": 4,
         "w": 6,
         "x": 6,
-        "y": 33
+        "y": 34
       },
       "fieldConfig": {
         "defaults": {
@@ -1782,7 +1784,7 @@
         "h": 4,
         "w": 6,
         "x": 12,
-        "y": 33
+        "y": 34
       },
       "fieldConfig": {
         "defaults": {
@@ -1842,7 +1844,7 @@
         "h": 4,
         "w": 6,
         "x": 18,
-        "y": 33
+        "y": 34
       },
       "fieldConfig": {
         "defaults": {
@@ -1902,7 +1904,7 @@
         "h": 11,
         "w": 12,
         "x": 0,
-        "y": 37
+        "y": 38
       },
       "fieldConfig": {
         "defaults": {
@@ -2019,7 +2021,7 @@
         "h": 11,
         "w": 12,
         "x": 12,
-        "y": 37
+        "y": 38
       },
       "fieldConfig": {
         "defaults": {
@@ -2136,7 +2138,7 @@
         "h": 11,
         "w": 12,
         "x": 0,
-        "y": 48
+        "y": 49
       },
       "fieldConfig": {
         "defaults": {
@@ -2330,7 +2332,7 @@
         "h": 11,
         "w": 12,
         "x": 12,
-        "y": 48
+        "y": 49
       },
       "fieldConfig": {
         "defaults": {
@@ -2524,7 +2526,7 @@
         "h": 11,
         "w": 12,
         "x": 0,
-        "y": 59
+        "y": 60
       },
       "fieldConfig": {
         "defaults": {
@@ -2718,7 +2720,7 @@
         "h": 11,
         "w": 12,
         "x": 12,
-        "y": 59
+        "y": 60
       },
       "fieldConfig": {
         "defaults": {
@@ -2929,7 +2931,7 @@
         "h": 11,
         "w": 12,
         "x": 0,
-        "y": 70
+        "y": 71
       },
       "fieldConfig": {
         "defaults": {
@@ -3123,7 +3125,7 @@
         "h": 11,
         "w": 12,
         "x": 0,
-        "y": 81
+        "y": 82
       },
       "fieldConfig": {
         "defaults": {
@@ -3317,7 +3319,7 @@
         "h": 11,
         "w": 12,
         "x": 12,
-        "y": 70
+        "y": 71
       },
       "fieldConfig": {
         "defaults": {
@@ -3511,7 +3513,7 @@
         "h": 11,
         "w": 12,
         "x": 12,
-        "y": 81
+        "y": 82
       },
       "fieldConfig": {
         "defaults": {
@@ -3624,7 +3626,7 @@
         "h": 11,
         "w": 12,
         "x": 0,
-        "y": 92
+        "y": 93
       },
       "fieldConfig": {
         "defaults": {
@@ -3818,7 +3820,7 @@
         "h": 11,
         "w": 12,
         "x": 12,
-        "y": 92
+        "y": 93
       },
       "fieldConfig": {
         "defaults": {
@@ -4008,7 +4010,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 103
+        "y": 104
       },
       "panels": []
     },
@@ -4025,7 +4027,7 @@
         "h": 11,
         "w": 12,
         "x": 0,
-        "y": 104
+        "y": 105
       },
       "fieldConfig": {
         "defaults": {
@@ -4219,7 +4221,7 @@
         "h": 11,
         "w": 12,
         "x": 12,
-        "y": 104
+        "y": 105
       },
       "fieldConfig": {
         "defaults": {
@@ -4413,7 +4415,7 @@
         "h": 11,
         "w": 12,
         "x": 0,
-        "y": 115
+        "y": 116
       },
       "fieldConfig": {
         "defaults": {
@@ -4650,7 +4652,7 @@
         "h": 11,
         "w": 12,
         "x": 12,
-        "y": 115
+        "y": 116
       },
       "fieldConfig": {
         "defaults": {
@@ -4787,7 +4789,7 @@
         "h": 11,
         "w": 12,
         "x": 0,
-        "y": 126
+        "y": 127
       },
       "options": {
         "calculate": false,
@@ -4850,7 +4852,7 @@
         "h": 11,
         "w": 12,
         "x": 12,
-        "y": 126
+        "y": 127
       },
       "fieldConfig": {
         "defaults": {
@@ -5087,7 +5089,7 @@
         "h": 11,
         "w": 12,
         "x": 0,
-        "y": 137
+        "y": 138
       },
       "fieldConfig": {
         "defaults": {
@@ -5281,7 +5283,7 @@
         "h": 11,
         "w": 12,
         "x": 12,
-        "y": 137
+        "y": 138
       },
       "fieldConfig": {
         "defaults": {
@@ -5422,7 +5424,7 @@
         "h": 11,
         "w": 12,
         "x": 0,
-        "y": 148
+        "y": 149
       },
       "fieldConfig": {
         "defaults": {
@@ -5583,7 +5585,7 @@
         "h": 11,
         "w": 12,
         "x": 12,
-        "y": 148
+        "y": 149
       },
       "fieldConfig": {
         "defaults": {
@@ -5772,7 +5774,7 @@
         "h": 11,
         "w": 12,
         "x": 0,
-        "y": 159
+        "y": 160
       },
       "fieldConfig": {
         "defaults": {
@@ -5966,7 +5968,7 @@
         "h": 12,
         "w": 24,
         "x": 0,
-        "y": 170
+        "y": 171
       },
       "fieldConfig": {
         "defaults": {
@@ -6137,7 +6139,7 @@
         "h": 11,
         "w": 12,
         "x": 12,
-        "y": 159
+        "y": 160
       },
       "fieldConfig": {
         "defaults": {

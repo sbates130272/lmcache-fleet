@@ -103,7 +103,9 @@ echo "== L2 on disk (./data/l2-server-N, ./data/l2-shared-N) =="
 here="$(cd "$(dirname "$0")/.." && pwd)"   # repo root, one level up from scripts/
 # Each server's own L2, then whatever shared tiers exist (L2_SHARED). A shared
 # directory belongs to a group of servers, so it is listed once, not per server.
-for d in $(seq 1 "$N" | sed "s|^|$here/data/l2-server-|") "$here"/data/l2-shared-*; do
+# L2_DATA_DIR, as given to gen_compose, moves these off the run's own disk.
+l2root="${L2_DATA_DIR:-$here/data}"
+for d in $(seq 1 "$N" | sed "s|^|$l2root/l2-server-|") "$l2root"/l2-shared-*; do
   i="${d##*/l2-}"
   [ -d "$d" ] || { case "$i" in shared-*) ;; *) echo "  $i: no $d" ;; esac; continue; }
   # Logical = what the server believes it stored: every .data name at its full

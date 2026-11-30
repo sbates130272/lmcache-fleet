@@ -231,11 +231,12 @@ def counts(title, parts, x, y, w=3, h=4, desc=""):
 # here simply does not show, rather than appearing under its raw name.
 RUN_ROWS = [("fleet", "Fleet"), ("l1", "L1"), ("l2_local", "L2, Local to a Server"),
             ("l2_shared", "L2, Shared between Servers"), ("l2_sim", "L2 Simulation"),
+            ("l2_files", "L2 Files"),
             ("events", "Cache Events"), ("aggregation", "Aggregation"),
             ("workload", "Workload"), ("image", "Image")]
 
 
-def run_table(x, y, w=24, h=11):
+def run_table(x, y, w=24, h=12):
     """The run's settings as two columns: what, and how it is set.
 
     One instant sample in table form is a single row whose columns are the
