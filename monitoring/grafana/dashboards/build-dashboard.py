@@ -176,6 +176,19 @@ def heatmap(title, expr, x, y, w=12, h=11, desc=""):
 GOOD, WARNING, CRITICAL = "#0aac23", "#fbb315", "#dc3c3d"
 
 
+def departed(metric):
+    """What departed instances left behind, per server, or one zero series.
+
+    The exporter publishes nothing here until an instance has gone, and a panel
+    with no series reads "No data", which looks like a broken query rather than
+    a fleet nobody restarted. The zero is added only when there is nothing
+    else, so it never sits under real series.
+    """
+    left = f'sum by (server) (lmcache_directory_{metric}{{tier="l2",server=~"$server"}})'
+    zero = 'label_replace(vector(0), "server", "none departed", "", "")'
+    return f"{left} or ({zero} unless on() {left})"
+
+
 def steps(*pairs):
     """Threshold steps from (colour, from-value) pairs; the first starts at -inf."""
     return [{"color": c, "value": v} for c, v in pairs]
@@ -636,16 +649,15 @@ panels = [
        "short", 12, 69, stacked=True, fill=70, overrides=ACCESS_OVERRIDES,
        desc="How often the coordinator reports each key as accessed."),
     ts("L2 Placements Left by Departed Instances",
-       [('sum by (server) (lmcache_directory_departed_placements{tier="l2",server=~"$server"})',
-         "{{server}}")],
+       [(departed("departed_placements"), "{{server}}")],
        "short", 0, 77, overrides=SERVER_OVERRIDES,
        desc="L2 blocks the directory still lists for instances that are no "
             "longer registered. A server takes a new instance id every time "
             "it starts, and the coordinator keeps a departed instance's L2 "
             "placements on purpose, so each restart strands that run's blocks "
             "here. Shown under the name the instance had; 'unknown' is one "
-            "the exporter never saw registered. Empty on a fleet that has "
-            "not been restarted."),
+            "the exporter never saw registered. A flat zero named 'none "
+            "departed' on a fleet that has not been restarted."),
     table("Most Reused Blocks",
           # summed by the three labels that matter, which is also what strips
           # __name__, job, instance and component. Those differ between the two
@@ -670,8 +682,7 @@ panels = [
                "not shuffle between polls. The two metrics carry identical "
                "labels, which is what lets them merge into one row."),
     ts("L2 Logical Bytes Left by Departed Instances",
-       [('sum by (server) (lmcache_directory_departed_placement_bytes{tier="l2",server=~"$server"})',
-         "{{server}}")],
+       [(departed("departed_placement_bytes"), "{{server}}")],
        "bytes", 12, 77, overrides=SERVER_OVERRIDES,
        desc="Bytes behind the panel on the left. No running server counts "
             "these towards its L2 usage, so nothing evicts them: they stay "
