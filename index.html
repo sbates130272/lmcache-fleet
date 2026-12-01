@@ -10,10 +10,13 @@
 </style>
 <header>
   <strong>LMCache Fleet</strong> — Grafana dashboard from the last
-  <a href="https://github.com/sbates130272/lmcache-fleet/actions/runs/46670611096">smoke-test run</a>
-  on main (<code>a7cd2faeb92dd73e4dd5c78f3d6a65e18be4e41a</code>): a 4-server fleet storing
-  200 sequences each into an L2 capped at 0.2 GiB per
-  server, so L1 spills to L2 and L2 evicts in turn. The dashboard
-  covers the fleet's whole lifetime, about 3 minute(s).
+  <a href="https://github.com/sbates130272/lmcache-fleet/actions/runs/46736166616">smoke-test run</a>
+  on main (<code>24a0cdd279759dac2b222516223c5b5de87411cb</code>): 8 servers dealt across
+  2 coordinators, with a fleet aggregator above them and
+  cache events carried over kafka. Each server stores
+  600 sequences into an L2 capped at 0.5 GiB, so L1
+  spills to L2 and L2 evicts in turn, and then reads a sample back.
+  The dashboard covers the fleet's whole lifetime, about
+  12 minute(s).
 </header>
 <img src="grafana-dashboard.png" alt="LMCache fleet Grafana dashboard">
