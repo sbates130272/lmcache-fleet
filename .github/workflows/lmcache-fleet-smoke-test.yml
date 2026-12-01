@@ -19,12 +19,23 @@ concurrency:
 
 env:
   # Two fleet shapes. A PR gates the merge, so it runs the small verified
-  # recipe from the README -- 2 servers, 40 sequences -- and stays quick. A
-  # push to main gates nothing and is what the published dashboard comes from,
-  # so it runs wider and longer: 4 servers and 5x the sequences, which is also
-  # the only place the fleet is exercised past the 2-server case.
-  NUM: ${{ github.event_name == 'push' && 4 || 2 }}
-  SEQ: ${{ github.event_name == 'push' && 200 || 40 }}
+  # recipe from the README -- 2 servers, 40 sequences, one coordinator -- and
+  # stays quick. A push to main gates nothing and is what the published
+  # dashboard comes from, so it runs wider and longer: 8 servers dealt across
+  # 2 coordinators with a fleet aggregator above them, cache events over
+  # Kafka, and 600 sequences stored at one every half second, which is five
+  # minutes of stores before the restores start. It is the only place the
+  # fleet is exercised past two servers, past one coordinator and off HTTP
+  # events, and without the aggregator the dashboard's Whole Fleet row has
+  # nothing to show.
+  # A manual run takes the wide shape too. That is how a change to it is tried
+  # on a branch before it merges: `gh workflow run ... --ref <branch>`.
+  NUM: ${{ github.event_name == 'pull_request' && 2 || 8 }}
+  SEQ: ${{ github.event_name == 'pull_request' && 40 || 600 }}
+  NUM_COORD: ${{ github.event_name == 'pull_request' && 1 || 2 }}
+  EVENT_TRANSPORT: ${{ github.event_name == 'pull_request' && 'http' || 'kafka' }}
+  STIM_INTERVAL: ${{ github.event_name == 'pull_request' && '0.2' || '0.5' }}
+  RESTORE_INTERVAL: ${{ github.event_name == 'pull_request' && '0.2' || '0.5' }}
   # L1 small enough that the sequences overflow it, and dedup on so the L2
   # spill costs ~1 MB per server instead of ~81 MB. Both tiers end up
   # populated, which is what makes this a fleet test rather than a start-up
@@ -40,7 +51,7 @@ jobs:
   smoke-test:
     name: lmcache-fleet - Smoke Test (${{ matrix.l2 }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     # Two L2 modes, because they are different code paths end to end: a
     # different backing adapter, an eviction controller that either exists or
     # does not, and DELETE events the unbounded fleet never sends. A PR runs
@@ -50,13 +61,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        l2: ${{ github.event_name == 'push' && fromJSON('["capped"]') || fromJSON('["unbounded", "capped"]') }}
+        l2: ${{ github.event_name == 'pull_request' && fromJSON('["unbounded", "capped"]') || fromJSON('["capped"]') }}
     env:
       # Sized against what each server stores, so the cap is always crossed:
       # 1 MiB per block and two blocks per sequence is 80 MiB on a PR and
-      # 400 MiB on main, against 0.05 GiB and 0.2 GiB. `make check` reads this
+      # 1200 MiB on main, against 0.05 GiB and 0.5 GiB. `make check` reads this
       # too, and with it set requires every server to have actually evicted.
-      L2_CAPACITY_GIB: ${{ matrix.l2 == 'capped' && (github.event_name == 'push' && '0.2' || '0.05') || '0' }}
+      L2_CAPACITY_GIB: ${{ matrix.l2 == 'capped' && (github.event_name == 'pull_request' && '0.05' || '0.5') || '0' }}
     # Needed only by the gh-pages publish below, which is why it is the one
     # scope granted rather than leaving the token at whatever the repo default
     # happens to be.
@@ -186,10 +197,13 @@ jobs:
           <header>
             <strong>LMCache Fleet</strong> — Grafana dashboard from the last
             <a href="https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}">smoke-test run</a>
-            on main (<code>${GITHUB_SHA}</code>): a ${NUM}-server fleet storing
-            ${SEQ} sequences each into an L2 capped at ${L2_CAPACITY_GIB} GiB per
-            server, so L1 spills to L2 and L2 evicts in turn. The dashboard
-            covers the fleet's whole lifetime, about ${WINDOW_MINS} minute(s).
+            on main (<code>${GITHUB_SHA}</code>): ${NUM} servers dealt across
+            ${NUM_COORD} coordinators, with a fleet aggregator above them and
+            cache events carried over ${EVENT_TRANSPORT}. Each server stores
+            ${SEQ} sequences into an L2 capped at ${L2_CAPACITY_GIB} GiB, so L1
+            spills to L2 and L2 evicts in turn, and then reads a sample back.
+            The dashboard covers the fleet's whole lifetime, about
+            ${WINDOW_MINS} minute(s).
           </header>
           <img src="grafana-dashboard.png" alt="LMCache fleet Grafana dashboard">
           HTML
@@ -242,11 +256,15 @@ jobs:
       # Every request of a session goes to the next server, so a server has
       # none of the session's history of its own. With local L2s alone the
       # most this trace can hit on two servers is 88.8% (`make trace-analyze`);
-      # with a shared tier it is 94.0%, and a run measures 93.4%. A floor of
-      # 0.9 therefore fails unless the shared tier is serving blocks.
+      # with a shared tier it is 94.0%, and a run measures 93.4% or more. A
+      # floor of 0.9 therefore fails unless the shared tier is serving blocks.
+      # The floor is on the fleet, in the report step, not on each client: the
+      # two clients keep their own clocks, and when one starts a moment ahead
+      # it stores what the other then finds. One run split 99.1% and 88.9%
+      # around a fleet rate of 94.0%.
       TRACE_ROUTE: request
       TRACE_SPEEDUP: 20
-      TRACE_MIN_HIT_RATE: 0.9
+      TRACE_MIN_HIT_RATE_FLEET: 0.9
     steps:
       - name: Check out code
         uses: actions/checkout@v7
@@ -287,7 +305,7 @@ jobs:
       # The hit-rate floor is indirect evidence. This is the direct kind: a hit
       # on a chunk the client never stored on its own server.
       - name: Require hits served from another server
-        run: make trace-report REPORT_ARGS=--require-remote
+        run: make trace-report REPORT_ARGS="--require-remote --min-hit-rate $TRACE_MIN_HIT_RATE_FLEET"
 
       - name: Report
         run: make report NUM=$NUM

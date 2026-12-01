@@ -5,15 +5,20 @@ set -euo pipefail
 COORD="${COORD:-http://127.0.0.1:9300}"
 N="${1:-3}"
 
-echo "== Coordinator @ $COORD =="
-python3 - "$COORD" <<'PY'
+# NUM_COORD, as given to gen_compose: the coordinators are published on the host
+# ports following the first one's, and each tracks only its own servers.
+COORDS="${NUM_COORD:-1}"
+
+echo "== $COORDS coordinator(s) from $COORD =="
+python3 - "$COORD" "$COORDS" <<'PY'
 import json, sys, urllib.request, collections
-coord = sys.argv[1]
-def get(path):
+base, port = sys.argv[1].rsplit(":", 1)
+coords = [f"{base}:{int(port) + k}" for k in range(int(sys.argv[2]))]
+def get(coord, path):
     with urllib.request.urlopen(coord + path, timeout=5) as r:
         return json.load(r)
 
-insts = get("/instances").get("instances", [])
+insts = [i for c in coords for i in get(c, "/instances").get("instances", [])]
 print(f"fleet: {len(insts)} registered instance(s)")
 for i in sorted(insts, key=lambda x: x["instance_id"]):
     print(f"  {i['instance_id']:40s} {i['ip']}:{i['http_port']}")
@@ -22,18 +27,20 @@ print("\n== Key directory (placements) ==")
 agg = collections.Counter()          # (instance_id, tier, backend) -> key count
 tiers = collections.Counter()        # tier -> placement count
 total_keys = 0
-offset = 0
-while True:
-    page = get(f"/directory/keys?limit=1000&offset={offset}")
-    total_keys = page["total"]
-    for k in page["keys"]:
-        for p in k.get("placements", []):
-            agg[(p.get("instance_id", "?"), p.get("tier", "?"), p.get("backend", "?"))] += 1
-            tiers[p.get("tier", "?")] += 1
-    offset += len(page["keys"])
-    if offset >= total_keys or not page["keys"]:
-        break
-print(f"unique keys tracked: {total_keys}")
+for coord in coords:
+    total = offset = 0
+    while True:
+        page = get(coord, f"/directory/keys?limit=1000&offset={offset}")
+        total = page["total"]
+        for k in page["keys"]:
+            for p in k.get("placements", []):
+                agg[(p.get("instance_id", "?"), p.get("tier", "?"), p.get("backend", "?"))] += 1
+                tiers[p.get("tier", "?")] += 1
+        offset += len(page["keys"])
+        if offset >= total or not page["keys"]:
+            break
+    total_keys += total
+print(f"keys tracked, added up across coordinators: {total_keys}")
 for (inst, tier, backend), n in sorted(agg.items()):
     print(f"  {inst:40s} {tier:3s} via {backend:6s} : {n}")
 for t, n in sorted(tiers.items()):

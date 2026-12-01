@@ -397,6 +397,10 @@ def cmd_report(args):
     _report_row("fleet", fleet)
     if args.require_remote and not fleet["hit_remote"]:
         sys.exit("FAIL: no hit came from another server; the shared tier served nothing")
+    rate = fleet["hit"] / (fleet["chunks"] or 1)
+    if rate < args.min_hit_rate:
+        sys.exit(f"FAIL: fleet hit rate {rate:.2%} is below --min-hit-rate "
+                 f"{args.min_hit_rate:.2%}")
 
 
 def _report_row(name, t):
@@ -462,6 +466,8 @@ def main():
     p.add_argument("run", help="directory of trace-N.jsonl logs")
     p.add_argument("--require-remote", action="store_true",
                    help="exit non-zero unless some hit came from another server")
+    p.add_argument("--min-hit-rate", type=float, default=0.0,
+                   help="exit non-zero below this fraction of chunks found, fleet-wide")
     p.set_defaults(func=cmd_report)
 
     args = ap.parse_args()

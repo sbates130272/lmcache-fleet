@@ -145,6 +145,7 @@ COMPUTED_DEFAULTS = {
     "RUN_UID": "your uid",
     "RUN_GID": "your gid",
     "AGE_BOUNDS": "5m,30m,1h,2h,4h,8h",
+    "AGGREGATE": "1 if NUM_COORD > 1",
 }
 
 
