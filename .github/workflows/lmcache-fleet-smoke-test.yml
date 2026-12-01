@@ -94,7 +94,11 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      # Normally under a minute. --with-deps runs apt-get update, and when the
+      # runner's mirror stops answering that hangs without failing: one run sat
+      # here until the job's own timeout cancelled it half an hour later.
       - name: Install playwright chromium
+        timeout-minutes: 5
         run: |
           pip install --quiet playwright
           playwright install --with-deps chromium
