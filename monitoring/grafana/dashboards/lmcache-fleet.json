@@ -5765,7 +5765,7 @@
       "id": 48,
       "type": "timeseries",
       "title": "L2 Placements Left by Departed Instances",
-      "description": "L2 blocks the directory still lists for instances that are no longer registered. A server takes a new instance id every time it starts, and the coordinator keeps a departed instance's L2 placements on purpose, so each restart strands that run's blocks here. Shown under the name the instance had; 'unknown' is one the exporter never saw registered. Empty on a fleet that has not been restarted.",
+      "description": "L2 blocks the directory still lists for instances that are no longer registered. A server takes a new instance id every time it starts, and the coordinator keeps a departed instance's L2 placements on purpose, so each restart strands that run's blocks here. Shown under the name the instance had; 'unknown' is one the exporter never saw registered. A flat zero named 'none departed' on a fleet that has not been restarted.",
       "datasource": {
         "type": "prometheus",
         "uid": "lmcache-prom"
@@ -5950,7 +5950,7 @@
             "type": "prometheus",
             "uid": "lmcache-prom"
           },
-          "expr": "sum by (server) (lmcache_directory_departed_placements{tier=\"l2\",server=~\"$server\"})",
+          "expr": "sum by (server) (lmcache_directory_departed_placements{tier=\"l2\",server=~\"$server\"}) or (label_replace(vector(0), \"server\", \"none departed\", \"\", \"\") unless on() sum by (server) (lmcache_directory_departed_placements{tier=\"l2\",server=~\"$server\"}))",
           "legendFormat": "{{server}}"
         }
       ]
@@ -6315,7 +6315,7 @@
             "type": "prometheus",
             "uid": "lmcache-prom"
           },
-          "expr": "sum by (server) (lmcache_directory_departed_placement_bytes{tier=\"l2\",server=~\"$server\"})",
+          "expr": "sum by (server) (lmcache_directory_departed_placement_bytes{tier=\"l2\",server=~\"$server\"}) or (label_replace(vector(0), \"server\", \"none departed\", \"\", \"\") unless on() sum by (server) (lmcache_directory_departed_placement_bytes{tier=\"l2\",server=~\"$server\"}))",
           "legendFormat": "{{server}}"
         }
       ]
