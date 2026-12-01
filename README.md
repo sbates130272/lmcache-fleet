@@ -761,7 +761,8 @@ in one of two shapes:
 # on a PR -- gates the merge, so it stays small and quick
 L2_DEDUP=1 L1_GIB=0.05 make run NUM=2 SEQ=40
 # on main -- gates nothing, and is where the published dashboard comes from
-L2_DEDUP=1 L1_GIB=0.05 L2_CAPACITY_GIB=0.2 make run NUM=4 SEQ=200
+L2_DEDUP=1 L1_GIB=0.05 L2_CAPACITY_GIB=0.5 NUM_COORD=2 EVENT_TRANSPORT=kafka \
+  STIM_INTERVAL=0.5 make run NUM=8 SEQ=600
 ```
 
 A PR runs its shape twice, side by side: once with L2 unbounded and once with
@@ -775,8 +776,13 @@ that ignored it.
 
 The PR shape is the verified recipe above; measured at 4m46s cold, of which
 2m31s was the image build, so roughly 2m40s once the layer cache is warm. The
-`main` shape is the only place the fleet is exercised past two servers, and it
-runs long enough that the dashboard has a real curve on it rather than a spike.
+`main` shape is the only place the fleet is exercised past two servers, past one
+coordinator and off HTTP events: 8 servers dealt across 2 coordinators, a fleet
+aggregator above them, and Kafka carrying the cache events. It stores for five
+minutes and then restores, so the dashboard has a real curve on it rather than
+a spike, and its Whole Fleet row has an aggregator to read. A manual run of the
+workflow takes the `main` shape without publishing, which is how a change to it
+is tried on a branch before it merges.
 
 The image is built in-workflow behind a buildx `type=gha` cache, which means
 the Dockerfile is continuously tested rather than only when someone remembers.

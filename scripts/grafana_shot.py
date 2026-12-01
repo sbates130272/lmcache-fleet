@@ -12,6 +12,17 @@ import sys
 from playwright.sync_api import sync_playwright
 
 
+def _last_panel_bottom(page):
+    return page.evaluate(
+        """() => {
+            const panels = document.querySelectorAll('.react-grid-item');
+            if (!panels.length) return null;
+            return Math.max(...[...panels].map(
+                p => p.getBoundingClientRect().bottom));
+        }"""
+    )
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("url", help="Grafana base URL, e.g. http://localhost:3000")
@@ -23,8 +34,9 @@ def main():
     # the image without making Grafana think they are visible. Making the
     # viewport itself tall enough for the whole dashboard is what gets every
     # panel to load.
-    # It has to exceed the dashboard, not match it: the dashboard is about 5240
-    # px tall, and anything past the viewport is cropped off below.
+    # This is only where it starts. The dashboard grows whenever a row is added
+    # and a fixed height then crops it without a word, so the viewport is
+    # stretched below until it clears the last panel.
     ap.add_argument("--height", type=int, default=6400)
     # Panels render from Prometheus queries that fire after first paint; a
     # networkidle wait returns before the graphs have data on them.
@@ -48,18 +60,22 @@ def main():
         try:
             page.goto(url, wait_until="networkidle", timeout=60_000)
             page.wait_for_timeout(int(args.settle * 1000))
+            height = args.height
+            for _ in range(4):
+                bottom = _last_panel_bottom(page)
+                if not bottom or bottom + 8 < height:
+                    break
+                # Panels past the old edge have not queried yet, and loading
+                # them can move the bottom again, hence the loop.
+                height = int(bottom) + 600
+                page.set_viewport_size({"width": args.width, "height": height})
+                page.wait_for_timeout(int(args.settle * 1000))
+            else:
+                bottom = None
             # The viewport is taller than the dashboard on purpose (see above),
             # so crop to the last panel rather than shipping the slack below it.
-            bottom = page.evaluate(
-                """() => {
-                    const panels = document.querySelectorAll('.react-grid-item');
-                    if (!panels.length) return null;
-                    return Math.max(...[...panels].map(
-                        p => p.getBoundingClientRect().bottom));
-                }"""
-            )
             clip = None
-            if bottom and bottom + 8 < args.height:
+            if bottom:
                 clip = {"x": 0, "y": 0,
                         "width": args.width, "height": int(bottom) + 8}
             page.screenshot(path=args.out, full_page=clip is None, clip=clip)

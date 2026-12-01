@@ -22,24 +22,43 @@ def get(coord, path, timeout=5):
         return json.load(r)
 
 
-def directory(coord):
-    """(total keys, {(instance_id, tier): placement count})."""
+def coordinators(first, count):
+    """The first coordinator's URL and the ones published on the ports after it."""
+    base, port = first.rsplit(":", 1)
+    return [f"{base}:{int(port) + k}" for k in range(count)]
+
+
+def instances(coords):
+    """Every registered server. Each reports to exactly one coordinator."""
+    return [i for c in coords for i in get(c, "/instances").get("instances", [])]
+
+
+def directory(coords):
+    """(total keys, {(instance_id, tier): placement count}), over every coordinator.
+
+    A coordinator tracks only the servers dealt to it, so the totals add up; a
+    key held under two coordinators counts once for each.
+    """
     agg = collections.Counter()
-    total = offset = 0
-    while True:
-        page = get(coord, f"/directory/keys?limit=1000&offset={offset}")
-        total = page["total"]
-        for key in page["keys"]:
-            for p in key.get("placements", []):
-                agg[(p.get("instance_id", "?"), p.get("tier", "?"))] += 1
-        offset += len(page["keys"])
-        if offset >= total or not page["keys"]:
-            return total, agg
+    fleet = 0
+    for coord in coords:
+        total = offset = 0
+        while True:
+            page = get(coord, f"/directory/keys?limit=1000&offset={offset}")
+            total = page["total"]
+            for key in page["keys"]:
+                for p in key.get("placements", []):
+                    agg[(p.get("instance_id", "?"), p.get("tier", "?"))] += 1
+            offset += len(page["keys"])
+            if offset >= total or not page["keys"]:
+                break
+        fleet += total
+    return fleet, agg
 
 
-def _l2_sample(coord, insts, http_base):
+def _l2_sample(coords, insts, http_base):
     """Per server: (name, capacity, used, L2 chunks stored, L2 placements listed)."""
-    _, agg = directory(coord)
+    _, agg = directory(coords)
     rows = []
     for inst in sorted(insts, key=lambda i: i.get("ip", "")):
         name, iid = inst.get("ip", ""), inst["instance_id"]
@@ -61,7 +80,7 @@ def _l2_sample(coord, insts, http_base):
     return rows
 
 
-def l2_eviction_failures(coord, insts, http_base, timeout):
+def l2_eviction_failures(coords, insts, http_base, timeout):
     """What is wrong with each server's L2 eviction; empty when it worked.
 
     A capacity that is configured but never enforced looks healthy from the
@@ -76,10 +95,10 @@ def l2_eviction_failures(coord, insts, http_base, timeout):
     watermark. So nothing is compared until two samples in a row agree.
     """
     deadline = time.monotonic() + timeout
-    rows = _l2_sample(coord, insts, http_base)
+    rows = _l2_sample(coords, insts, http_base)
     while True:
         time.sleep(3)
-        again = _l2_sample(coord, insts, http_base)
+        again = _l2_sample(coords, insts, http_base)
         if again == rows:
             break
         rows = again
@@ -106,7 +125,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("servers", type=int, nargs="?", default=2,
                     help="number of servers that must be registered")
-    ap.add_argument("--coord", default="http://127.0.0.1:9300")
+    ap.add_argument("--coord", default="http://127.0.0.1:9300",
+                    help="the first coordinator")
+    ap.add_argument("--coordinators", type=int,
+                    default=int(os.environ.get("NUM_COORD", "1")),
+                    help="coordinators the servers are dealt across, on the "
+                         "host ports following --coord's")
     ap.add_argument("--min-keys", type=int, default=1)
     ap.add_argument("--l2-eviction", action="store_true",
                     help="also require every server to have evicted from L2 "
@@ -119,6 +143,7 @@ def main():
     ap.add_argument("--timeout", type=float, default=90,
                     help="seconds to wait for the directory to satisfy the checks")
     args = ap.parse_args()
+    coords = coordinators(args.coord, args.coordinators)
 
     deadline = time.monotonic() + args.timeout
     failures = ["no attempt completed"]
@@ -128,8 +153,8 @@ def main():
 
     while True:
         try:
-            insts = get(args.coord, "/instances").get("instances", [])
-            total, agg = directory(args.coord)
+            insts = instances(coords)
+            total, agg = directory(coords)
             failures = []
 
             if len(insts) < args.servers:
@@ -163,7 +188,7 @@ def main():
     if args.l2_eviction:
         print("\nL2 eviction:")
         try:
-            failures = l2_eviction_failures(args.coord, insts, args.http_base, args.timeout)
+            failures = l2_eviction_failures(coords, insts, args.http_base, args.timeout)
         except (urllib.error.URLError, OSError, KeyError, ValueError) as exc:
             failures = [f"server not answering: {exc}"]
         if failures:
@@ -172,7 +197,7 @@ def main():
                 print(f"  {f}", file=sys.stderr)
             return 1
         evicted = ", L2 evicted and within capacity"
-    print(f"\nPASS: {args.servers} server(s), L1 and L2 placements on each{evicted}")
+    print(f"\nPASS: {args.servers} server(s) under {len(coords)} coordinator(s), L1 and L2 placements on each{evicted}")
     return 0
 
 
