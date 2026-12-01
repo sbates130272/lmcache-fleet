@@ -35,13 +35,19 @@ import sys
 # "undocumented", rather than quietly going unmentioned.
 ENV_DOCS = {
     "NUM_SERVERS": ("Fleet", "number of MP servers"),
-    "NUM_COORD": ("Fleet", "coordinators; must be 1 (v0.5.8 has no clustering)"),
+    "NUM_COORD": ("Fleet", "coordinators the servers are dealt across; each tracks only its own"),
+    "COORD_EVENT_FLUSH_INTERVAL": ("Fleet", "seconds between a server's cache-event posts; unset = LMCache's 1"),
+    "EVENT_TRANSPORT": ("Fleet", "how cache events reach a coordinator: http (lossy when it is slow) or kafka"),
+    "KAFKA_IMAGE": ("Fleet", "Kafka broker image, used with EVENT_TRANSPORT=kafka"),
+    "KAFKA_RETENTION_MINUTES": ("Fleet", "how long the broker keeps events: a coordinator's catch-up window"),
+    "KV_EVENT_LOG_SIZE": ("Fleet", "records each server keeps for KV-event subscribers; 0 = channel off"),
     "LMCACHE_IMAGE": ("Fleet", "image for coordinator, servers and stimulators"),
     "CHUNK_SIZE": ("Fleet", "chunk size; must match across servers and coordinator"),
     "L1_GIB": ("Fleet", "per-server L1 DRAM tier size in GiB"),
     "EVICT_WATERMARK": ("Fleet", "L1 fraction that triggers the L2 spill"),
+    "EVICT_RATIO": ("Fleet", "fraction of L1 evicted each time that triggers"),
     "SHM_SIZE": ("Fleet", "/dev/shm per server and stimulator"),
-    "COORD_PORT": ("Fleet", "host port the coordinator is published on"),
+    "COORD_PORT": ("Fleet", "host port of the first coordinator; the rest follow it"),
     "HTTP_BASE": ("Fleet", "first host port for the servers' HTTP APIs"),
 
     "SEQ": ("Workload", "sequences each stimulator stores (its window width)"),
@@ -71,6 +77,7 @@ ENV_DOCS = {
     "L2_EVICT_WATERMARK": ("L2 simulation", "L2 usage fraction that triggers eviction"),
     "L2_EVICT_RATIO": ("L2 simulation", "fraction of L2 evicted each time it triggers"),
 
+    "L2_DATA_DIR": ("L2 simulation", "absolute host directory for the L2 files, e.g. /dev/shm/lmcache-l2; unset = data/"),
     "L2_SHARED": ("L2 sharing", "0 = each server its own L2; 1 = add a tier the servers share; only = shared tier alone"),
     "SHARE_GROUPS": ("L2 sharing", "shared directories the servers are dealt across: 1 = all share one, NUM_SERVERS = none do"),
     "L2_SHARED_CAPACITY_GIB": ("L2 sharing", "shared-tier capacity in logical GiB, counted per server; 0 = unbounded"),
@@ -101,12 +108,17 @@ ENV_DOCS = {
     "QUIET_ACCESS_PATHS": ("Monitoring", "comma-separated path prefixes treated as polled"),
     "GRAFANA_PORT": ("Monitoring", "pin Grafana to exactly this host port"),
     "DIRECTORY_POLL": ("Monitoring", "seconds between directory exporter polls"),
+    "DIRECTORY_PAGE_SIZE": ("Monitoring", "keys per page the exporter reads; up to 10000"),
+    "AGGREGATE": ("Monitoring", "1 = run fleet aggregators above the coordinators; on when NUM_COORD > 1"),
+    "AGG_FANOUT": ("Monitoring", "children per aggregator; 0 = one aggregator over all, N >= 2 = a tree"),
+    "AGG_POLL": ("Monitoring", "seconds between an aggregator's reads of its children"),
+    "AGG_PORT": ("Monitoring", "host port the root aggregator is published on"),
+    "SUMMARY_BLOOM_BITS": ("Monitoring", "bits in the fleet summary's block filter; same at every level"),
 
     "RUN_UID": ("Runtime", "uid every container runs as"),
     "RUN_GID": ("Runtime", "gid every container runs as"),
     "CGROUP_PARENT": ("Runtime", "systemd slice for every container, e.g. system.slice; unset = docker's default"),
     "COMPOSE_PROJECT_NAME": ("Runtime", "scopes the network and container names"),
-    "LMCACHE_VERSION": ("Runtime", "version named in the NUM_COORD error only"),
 
     # Read by the exporter itself, so they are set on that service rather than
     # passed to gen_compose.
@@ -218,15 +230,77 @@ if "--env-vars" in sys.argv:
 # ---------------- tunables (env-overridable) --------------------------------
 NUM_SERVERS = int(os.environ.get("NUM_SERVERS", sys.argv[1] if len(sys.argv) > 1 else "3"))
 
-# Fleet size is programmable; coordinator count is not. LMCache v0.5.8 has no
-# coordinator clustering: the key directory lives in one process, the server's
-# --coordinator-url takes a single URL, and the only persistence is a
-# single-writer --checkpoint-path. Named here so the topology is explicit and
-# so this becomes a real knob if upstream grows HA coordinators.
+# Coordinators. LMCache v0.5.8 has no coordinator clustering: a key directory
+# lives in one process, and a server's --coordinator-url takes a single URL. So
+# more than one coordinator here means pods, not a cluster: servers are dealt
+# across NUM_COORD coordinators in turn, each of which tracks its own servers
+# and knows nothing of the rest. That is what a single coordinator needs once a
+# fleet outgrows it. It decodes and applies every cache event on one event
+# loop; measured on 100 servers replaying agent traces it was offered about 960
+# batches a second, applied 81, and spent the rest of its core decoding posts
+# that had already timed out at the server. Past that point it does not slow
+# down, it stops being right. Dealing is the same modulo SHARE_GROUPS uses, so
+# NUM_COORD == SHARE_GROUPS gives each shared L2 directory its own coordinator.
 NUM_COORD = int(os.environ.get("NUM_COORD", "1"))
-if NUM_COORD != 1:
-    sys.exit(f"NUM_COORD={NUM_COORD}: LMCache {os.environ.get('LMCACHE_VERSION', 'v0.5.8')} "
-             "supports exactly one coordinator per fleet")
+if not 1 <= NUM_COORD <= NUM_SERVERS:
+    sys.exit(f"NUM_COORD={NUM_COORD} must be between 1 and NUM_SERVERS={NUM_SERVERS}")
+
+
+def coord_name(k):
+    """Service name of coordinator k. The first keeps the bare name everything
+    outside this file knows it by."""
+    return "coordinator" if k == 1 else f"coordinator-{k}"
+
+
+def coord_of(i):
+    """Which coordinator (1-based) server i reports to."""
+    return (i - 1) % NUM_COORD + 1
+
+
+def exporter_name(k):
+    return "directory-exporter" if k == 1 else f"directory-exporter-{k}"
+
+
+# Fleet aggregators: what stands above coordinators that know only their own
+# servers. Each directory exporter publishes a summary of its coordinator's
+# directory that can be merged with others' (monitoring/exporter/
+# fleet_summary.py), and an aggregator merges its children's and publishes the
+# result in the same form -- so an aggregator's children can be aggregators.
+#
+#   AGG_FANOUT  children per aggregator. 0 puts one aggregator over every
+#               coordinator. N >= 2 builds a tree: aggregators over groups of N
+#               exporters, then over groups of N of those, up to a single root.
+#               The numbers at the root are the same either way; the tree is
+#               there to show, and to test, that nothing changes with depth.
+#
+# The root is always the service `aggregator`; the rest are named by level.
+AGGREGATE = os.environ.get("AGGREGATE", "1" if NUM_COORD > 1 else "0") \
+    not in ("0", "", "false", "no")
+AGG_FANOUT = int(os.environ.get("AGG_FANOUT", "0"))
+AGG_POLL = os.environ.get("AGG_POLL", "30")
+# The root answers /summary and /locate?hash=..., so it is published on the
+# host's loopback like the coordinators are.
+AGG_PORT = int(os.environ.get("AGG_PORT", "9106"))
+if AGG_FANOUT < 0 or AGG_FANOUT == 1:
+    sys.exit(f"AGG_FANOUT={AGG_FANOUT} must be 0 (one aggregator over everything) or at "
+             "least 2: a fan-out of 1 never narrows to a root")
+AGGREGATORS = []          # (name, level, [child URL, ...], is the root)
+if AGGREGATE:
+    _below = [f"http://{exporter_name(k)}:9105" for k in range(1, NUM_COORD + 1)]
+    _level = 1
+    while True:
+        _fan = AGG_FANOUT or len(_below)
+        _groups = [_below[i:i + _fan] for i in range(0, len(_below), _fan)]
+        _root = len(_groups) == 1
+        _names = ["aggregator" if _root else f"aggregator-{_level}-{n}"
+                  for n in range(1, len(_groups) + 1)]
+        AGGREGATORS += [(name, _level, group, _root)
+                        for name, group in zip(_names, _groups, strict=True)]
+        if _root:
+            break
+        _below = [f"http://{name}:9106" for name in _names]
+        _level += 1
+AGG_LEVELS = max((level for _n, level, _c, _r in AGGREGATORS), default=0)
 
 # Sizes are GiB, and named so. LMCache's own flags say "gb" (--l1-size-gb,
 # max_capacity_gb) but multiply by 1024**3, so the old *_GB names here promised
@@ -253,7 +327,86 @@ COORD_PORT   = int(os.environ.get("COORD_PORT", "9300")) # host 127.0.0.1 port f
 COORD_NET_PORT = 9300
 HTTP_BASE    = int(os.environ.get("HTTP_BASE", "8181")) # host ports: 8181, 8182, ...
 EVICT_WATERMARK = os.environ.get("EVICT_WATERMARK", "0.8")
+# Fraction of L1 evicted each time the watermark is crossed. LMCache's default;
+# named here because the size of one eviction is the size of one cache event.
+EVICT_RATIO = float(os.environ.get("EVICT_RATIO", "0.2"))
+if not 0 < EVICT_RATIO <= 1:
+    sys.exit(f"EVICT_RATIO={EVICT_RATIO:g} must be in (0, 1]")
 SHM_SIZE = os.environ.get("SHM_SIZE", "512m")
+
+# Two things a server keeps in memory for the sake of whoever tracks its blocks,
+# both invisible at four servers and both decisive at a hundred.
+#
+# The KV-event channel: a log of store and eviction records plus a cache of the
+# tokens behind them, for engines that subscribe to it. Nothing in this fleet
+# does, and it still fills: up to 32768 records and 65536 token bindings, each
+# holding a chunk's token ids as Python ints, about 10 KB apiece. Measured at
+# roughly a quarter of a GiB an hour per server until full. Off by default
+# here; set a size to turn it back on.
+KV_EVENT_LOG_SIZE = int(os.environ.get("KV_EVENT_LOG_SIZE", "0"))
+# How often a server posts its cache events to its coordinator. Unset leaves
+# LMCache's own default of one second.
+COORD_EVENT_FLUSH_INTERVAL = os.environ.get("COORD_EVENT_FLUSH_INTERVAL", "")
+# How cache events get from a server to its coordinator.
+#
+#   http   a post about once a second, given two seconds and never retried. A
+#          coordinator that is slow for any reason -- applying events, a garbage
+#          collection, someone paging its directory -- costs the events posted
+#          meanwhile, and the server's view stays incomplete from then on.
+#   kafka  servers produce to a topic and the coordinator reads it on a thread
+#          of its own. A slow coordinator falls behind and catches up; nothing
+#          is dropped. Frozen for 30 s on four servers, an http coordinator
+#          ended with 2,212 of 2,400 L2 placements and a kafka one with all of
+#          them.
+#
+# One topic per coordinator, so each reads only its own servers' events. LMCache
+# can instead split one topic between coordinators in a consumer group, but the
+# split follows Kafka's partitioning rather than who registered where, and a
+# coordinator ends up holding placements for servers it has never heard of.
+EVENT_TRANSPORT = os.environ.get("EVENT_TRANSPORT", "http")
+if EVENT_TRANSPORT not in ("http", "kafka"):
+    sys.exit(f"EVENT_TRANSPORT={EVENT_TRANSPORT!r} must be http or kafka")
+KAFKA = EVENT_TRANSPORT == "kafka"
+KAFKA_IMAGE = os.environ.get("KAFKA_IMAGE", "apache/kafka:latest")
+# How long the broker keeps events. They are only ever read once, moments after
+# they are written, so this is how long a coordinator can be away and still
+# catch up -- and what bounds the disk: a hundred servers replaying agent
+# traces write gigabytes of events an hour.
+KAFKA_RETENTION_MINUTES = float(os.environ.get("KAFKA_RETENTION_MINUTES", "30"))
+_KAFKA_SITE = "/opt/lmcache-fleet/kafka-site"
+_KAFKA_SITE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                               "data", "kafka-site")
+if KAFKA and not os.path.isdir(os.path.join(_KAFKA_SITE_DIR, "confluent_kafka")):
+    # The image carries no Kafka client. LMCache needs confluent-kafka below
+    # 2.16: with 2.16 the coordinator's /metrics handler blocks its event loop
+    # for good on the first scrape.
+    sys.exit("EVENT_TRANSPORT=kafka needs the Kafka client under data/kafka-site: "
+             "run `make kafka-deps` (or `make up`, which does)")
+KAFKA_MOUNT = (f"      - ../data/kafka-site:{_KAFKA_SITE}:ro   # confluent-kafka, see make kafka-deps\n"
+               if KAFKA else "")
+
+
+def kafka_topic(k):
+    return f"lmcache-cache-events-{k}"
+
+
+def server_event_flags(i):
+    """The event flags of server i: what it keeps, how often and where it sends."""
+    return (f"      --kv-event-log-size {KV_EVENT_LOG_SIZE}\n"
+            + (f"      --coordinator-event-flush-interval {float(COORD_EVENT_FLUSH_INTERVAL):g}\n"
+               if COORD_EVENT_FLUSH_INTERVAL else "")
+            + (f"      --coordinator-event-transport kafka\n"
+               f"      --coordinator-kafka-bootstrap-servers kafka:9092\n"
+               f"      --coordinator-kafka-topic {kafka_topic(coord_of(i))}\n" if KAFKA else ""))
+
+
+def coordinator_event_flags(k):
+    """Where coordinator k reads events from. Its own consumer group, so no
+    other coordinator can be handed a share of its topic."""
+    return (f"      --event-transport kafka\n"
+            f"      --kafka-bootstrap-servers kafka:9092\n"
+            f"      --kafka-topic {kafka_topic(k)}\n"
+            f"      --kafka-group-id lmcache-{coord_name(k)}\n" if KAFKA else "")
 
 # Run every container as the invoking user so files written to the L2 bind
 # mounts are owned by us, not by whatever uid the image happens to default to.
@@ -376,6 +529,20 @@ if not 0 < L2_EVICT_RATIO <= 1:
 #                 across them in turn, so 1 means the whole fleet shares one,
 #                 and NUM_SERVERS means nobody shares anything -- the sweep
 #                 from one to the other is how sharing is varied.
+# Where the L2 directories live on the host. Unset, under data/ with the rest
+# of a run's state. Under dedup the L2 simulator turns every stored block into
+# a link, and a fleet of any size then asks the filesystem for thousands of
+# creates, renames, links and deletes a second: 80 servers saturated a SATA SSD
+# within three hours, and from then on the disk, not LMCache, set the fleet's
+# pace and eventually starved everything else on it. The contents are a few GB
+# of links, so a RAM-backed directory such as /dev/shm/lmcache-l2 holds them
+# easily; tier latency then comes from the simulator's delays, which is where a
+# model of a tier's speed belongs. An absolute path, bind-mounted as it is:
+# some nodes refuse a symlink as a bind source.
+L2_DATA_DIR = os.environ.get("L2_DATA_DIR", "").rstrip("/")
+if L2_DATA_DIR and not os.path.isabs(L2_DATA_DIR):
+    sys.exit(f"L2_DATA_DIR={L2_DATA_DIR!r} must be an absolute path")
+_L2_MOUNT_ROOT = L2_DATA_DIR or "../data"
 L2_SHARED = os.environ.get("L2_SHARED", "0")
 if L2_SHARED in ("", "false", "no"):
     L2_SHARED = "0"
@@ -495,7 +662,7 @@ COORD_CHECKPOINT_INTERVAL = os.environ.get("COORD_CHECKPOINT_INTERVAL", "60")
 QUIET_ACCESS_LOG = os.environ.get("QUIET_ACCESS_LOG", "1")
 _QUIET_MOUNT = "/opt/lmcache-fleet/quiet"
 _PYTHONPATH = ([_QUIET_MOUNT] if QUIET_ACCESS_LOG not in ("0", "", "false", "no") else []) \
-    + ([PLUGIN_PYTHONPATH] if L2_PLUGIN else [])
+    + ([PLUGIN_PYTHONPATH] if L2_PLUGIN else []) + ([_KAFKA_SITE] if KAFKA else [])
 # Mounted on every lmcache container; only the HTTP servers have an access log
 # to quieten, but the path has to exist wherever PYTHONPATH names it.
 QUIET_MOUNT = (f"      - ../docker/quiet:{_QUIET_MOUNT}:ro      # access-log filter\n"
@@ -503,18 +670,24 @@ QUIET_MOUNT = (f"      - ../docker/quiet:{_QUIET_MOUNT}:ro      # access-log fil
 PY_ENV = f"      PYTHONPATH: {':'.join(_PYTHONPATH)}\n" if _PYTHONPATH else ""
 # Both files live in the data tree, so `make clean` takes them with the rest
 # of the run's state rather than leaving a stale directory to be resumed from.
-COORD_STATE_MOUNT = ("      - ../data/coordinator:/state            "
-                     "# checkpointed key directory, pins and quotas\n"
-                     if COORD_CHECKPOINT else "")
+def _coord_volumes(k):
+    """The volumes block of coordinator k: the access-log filter, and its own
+    state directory when it checkpoints."""
+    state = (f"      - ../data/{coord_name(k)}:/state            "
+             "# checkpointed key directory, pins and quotas\n"
+             if COORD_CHECKPOINT else "")
+    mounts = QUIET_MOUNT + KAFKA_MOUNT + state
+    return f"    volumes:\n{mounts}" if mounts else ""
+
+
 COORD_FLAGS = (f"      --checkpoint-path /state/checkpoint.json\n"
                f"      --checkpoint-interval {COORD_CHECKPOINT_INTERVAL}\n"
                f"      --metadata-path /state/metadata.json\n"
                if COORD_CHECKPOINT else "")
-_coord_vols = QUIET_MOUNT + COORD_STATE_MOUNT
-COORD_VOLUMES = f"    volumes:\n{_coord_vols}" if _coord_vols else ""
 # The coordinator loads no plugins, so it gets the quiet path only rather than
 # a PYTHONPATH naming a plugins mount it does not have.
-COORD_ENV = f"      PYTHONPATH: {_QUIET_MOUNT}\n" if QUIET_MOUNT else ""
+_coord_path = ([_QUIET_MOUNT] if QUIET_MOUNT else []) + ([_KAFKA_SITE] if KAFKA else [])
+COORD_ENV = f"      PYTHONPATH: {':'.join(_coord_path)}\n" if _coord_path else ""
 L2_ENV = PY_ENV
 L2_PLUGIN_MOUNT = (f"      - ../plugins:{_PLUGIN_MOUNT}:ro           # out-of-tree L2 adapters\n"
                    if L2_PLUGIN else "")
@@ -596,6 +769,20 @@ GRAFANA_PORT_SPEC = (f"{_grafana_port}:3000" if _grafana_port
 # per-server inventory, placement age, replication and churn.
 EXPORTER_IMAGE = os.environ.get("EXPORTER_IMAGE", "python:3-alpine")
 DIRECTORY_POLL = os.environ.get("DIRECTORY_POLL", "15")
+# Keys the exporter asks the coordinator for at a time. Every page costs the
+# coordinator a pass over its whole directory before the keys themselves, and
+# it answers on the same event loop that applies cache events, so on a large
+# directory fewer, larger pages are much cheaper for both: 82,000 keys took
+# 11 s in pages of 1000 and under 5 s in pages of 5000. The coordinator caps a
+# page at 10000.
+DIRECTORY_PAGE_SIZE = int(os.environ.get("DIRECTORY_PAGE_SIZE", "1000"))
+if not 1 <= DIRECTORY_PAGE_SIZE <= 10000:
+    sys.exit(f"DIRECTORY_PAGE_SIZE={DIRECTORY_PAGE_SIZE} must be between 1 and 10000, "
+             "the most the coordinator will return in one page")
+# The exporter serves its last finished poll, so Prometheus can read it more
+# often than it polls. It has to once polls are minutes apart: a series not
+# sampled for five minutes goes stale and every directory panel shows gaps.
+DIRECTORY_SCRAPE = min(float(DIRECTORY_POLL), 60.0)
 
 # KV shape for bench: (n_kv,n_blocks,tokens_per_block,n_heads,head_dim):dtype:n_layers
 # Sized small — this host has ~4 GB spare RAM. Each bench client allocates
@@ -652,6 +839,62 @@ if TRACE and not os.path.isfile(os.path.join(_TRACE_DIR, "index.jsonl")):
     sys.exit(f"TRACE={TRACE}: no token trace at {_TRACE_DIR} "
              "(make trace-synth or make trace-exgentic builds one)")
 
+# ---------------- what this run is --------------------------------------------
+# The dashboard's top row describes the run it is showing: tier sizes, the L2
+# simulation, the workload. None of that is in any metric -- the servers export
+# L2 usage but not capacity, and the simulator's settings appear nowhere -- so
+# it is published here as the labels of one constant series, by a recording
+# rule. A rule rather than the directory exporter because the exporter is the
+# first thing to fall over on a fleet too big for it, and a description of the
+# run is most wanted exactly then.
+def _tier(capacity_gib, delays):
+    """One L2 tier in words: backing adapter, capacity, eviction, latency."""
+    if capacity_gib:
+        text = (f"{capacity_gib:g} GiB per server, {L2_EVICT_POLICY} at "
+                f"{L2_EVICT_WATERMARK:.0%} evicting {L2_EVICT_RATIO:.0%}")
+    else:
+        text = "unbounded, never evicts"
+    lag = ", ".join(f"{name} +{delays.get(f'{name}_delay_ms', 0):g} ms"
+                    for name in ("read", "write") if delays.get(f"{name}_delay_ms"))
+    return f"{text}; {lag}" if lag else text
+
+
+if TRACE:
+    _workload = (f"trace {TRACE}: route by {TRACE_ROUTE}, {TRACE_LANES} lanes, "
+                 f"speedup {TRACE_SPEEDUP:g}"
+                 + (f", stops at {TRACE_DURATION:g} s" if TRACE_DURATION else ""))
+else:
+    _workload = (f"synthetic windows: {SEQS} sequences of {NUM_TOKENS} tokens per server, "
+                 f"{STIM_OP} every {STIM_INTERVAL:g} s")
+RUN_INFO = {
+    "fleet": (f"{NUM_SERVERS} server{'s' if NUM_SERVERS != 1 else ''}, "
+              + ("1 coordinator" if NUM_COORD == 1 else
+                 f"{NUM_COORD} coordinators each tracking its own "
+                 f"{'server' if NUM_COORD == NUM_SERVERS else 'servers'}")
+              + f", {CHUNK_SIZE}-token chunks"),
+    "l1": f"{L1_GIB:g} GiB DRAM per server, spills to L2 at {float(EVICT_WATERMARK):.0%}",
+    "l2_local": "none" if L2_SHARED == "only" else _tier(L2_CAPACITY_GIB, L2_DELAYS),
+    "l2_shared": ("none" if L2_SHARED == "0" else
+                  f"{SHARE_GROUPS} director{'y' if SHARE_GROUPS == 1 else 'ies'} for "
+                  f"{NUM_SERVERS} servers; "
+                  + _tier(L2_SHARED_CAPACITY_GIB, L2_SHARED_DELAYS)),
+    "l2_sim": ((f"dedup on ({L2_LINK_MODE}s): L2 contents are fake" if L2_DEDUP
+                else "latency only: L2 contents are real") if L2_PLUGIN
+               else "off: stock adapter, real bytes"),
+    "aggregation": (
+        "none: nothing above the coordinator" + ("s" if NUM_COORD > 1 else "")
+        if not AGGREGATORS else
+        f"{len(AGGREGATORS)} aggregator{'s' if len(AGGREGATORS) != 1 else ''} in "
+        f"{AGG_LEVELS} level{'s' if AGG_LEVELS != 1 else ''} above the coordinators"
+        + (f", {AGG_FANOUT} children each" if AGG_FANOUT else "")),
+    "events": (f"Kafka, one topic per coordinator, kept {KAFKA_RETENTION_MINUTES:g} minutes: "
+               "a late coordinator catches up" if KAFKA else
+               "HTTP posts from each server about once a second: one that times out is dropped"),
+    "l2_files": (f"under {L2_DATA_DIR}" if L2_DATA_DIR else "under data/, on the run's own disk"),
+    "workload": _workload,
+    "image": IMAGE,
+}
+
 servers, stimulators = [], []
 
 for i in range(1, NUM_SERVERS + 1):
@@ -661,10 +904,10 @@ for i in range(1, NUM_SERVERS + 1):
         for spec in l2_adapters(i))
     l2_volumes = ""
     if L2_SHARED != "only":
-        l2_volumes += (f"      - ../data/l2-server-{i}:/data/l2"
+        l2_volumes += (f"      - {_L2_MOUNT_ROOT}/l2-server-{i}:/data/l2"
                        "              # this server's own L2\n")
     if L2_SHARED != "0":
-        l2_volumes += (f"      - ../data/l2-shared-{share_group(i)}:/data/l2-shared"
+        l2_volumes += (f"      - {_L2_MOUNT_ROOT}/l2-shared-{share_group(i)}:/data/l2-shared"
                        "       # the L2 its share group has in common\n")
     servers.append(f"""  {name}:
     image: {IMAGE}
@@ -675,7 +918,7 @@ for i in range(1, NUM_SERVERS + 1):
     ports:
       - "127.0.0.1:{HTTP_BASE + i - 1}:8080"   # HTTP API on host for /status, /cache/objects
     volumes:
-{l2_volumes}{L2_PLUGIN_MOUNT}{QUIET_MOUNT}    healthcheck:
+{l2_volumes}{L2_PLUGIN_MOUNT}{QUIET_MOUNT}{KAFKA_MOUNT}    healthcheck:
       test: ["CMD", "/opt/venv/bin/python", "-c",
              "import urllib.request;urllib.request.urlopen('http://localhost:8080/healthcheck',timeout=2)"]
       interval: 5s
@@ -690,12 +933,13 @@ for i in range(1, NUM_SERVERS + 1):
       --l1-size-gb {L1_GIB}
       --eviction-policy LRU
       --eviction-trigger-watermark {EVICT_WATERMARK}
+      --eviction-ratio {EVICT_RATIO:g}
       --supported-transfer-mode auto
       --shm-name fleet{i} --no-l1-use-lazy
-      --coordinator-url http://coordinator:{COORD_NET_PORT}
+      --coordinator-url http://{coord_name(coord_of(i))}:{COORD_NET_PORT}
       --coordinator-advertise-ip {name}
       --coordinator-event-reporting
-{l2_flags}
+{server_event_flags(i)}{l2_flags}
 """)
 
     # Everything a client of server i needs, whichever operation it runs.
@@ -759,24 +1003,12 @@ for i in range(1, NUM_SERVERS + 1):
       --log /run/trace-{i}.jsonl
 """)
 
-compose = f"""# Generated by gen_compose.py — LMCache Fleet Demo (v0.5.8)
-# {NUM_SERVERS} MP servers (L1 DRAM + L2 fs) + {NUM_COORD} coordinator + {NUM_SERVERS} stimulators.
-# Containers run as uid:gid {RUN_UID}:{RUN_GID}; project "{PROJECT}" scopes the network.
-# Regenerate with: NUM_SERVERS=<n> SEQ=<seqs> python3 gen_compose.py
-
-name: {PROJECT}
-
-networks:
-  fleet:
-    driver: bridge
-
-services:
-  coordinator:
+coordinators = "\n".join(f"""  {coord_name(k)}:
     image: {IMAGE}
-    hostname: coordinator
+    hostname: {coord_name(k)}
 {NO_ENTRYPOINT}{RUN_AS}{COORD_ENV}    networks: [fleet]
-{COORD_VOLUMES}    ports:
-      - "127.0.0.1:{COORD_PORT}:{COORD_NET_PORT}"
+{_coord_volumes(k)}    ports:
+      - "127.0.0.1:{COORD_PORT + k - 1}:{COORD_NET_PORT}"
     healthcheck:
       test: ["CMD", "/opt/venv/bin/python", "-c",
              "import urllib.request;urllib.request.urlopen('http://localhost:{COORD_NET_PORT}/healthz',timeout=2)"]
@@ -788,7 +1020,87 @@ services:
       --host 0.0.0.0 --port {COORD_NET_PORT}
       --chunk-size {CHUNK_SIZE}
       --instance-timeout 30
-{COORD_FLAGS}
+{coordinator_event_flags(k)}{COORD_FLAGS}""" for k in range(1, NUM_COORD + 1))
+
+
+# The filter in a fleet summary is one size at every level, because filters
+# merge by OR. The default (1 MiB of bits) is about 1% wrong at 870,000 blocks
+# beneath the root; a bigger fleet wants a bigger one.
+SUMMARY_BLOOM_BITS = os.environ.get("SUMMARY_BLOOM_BITS", "")
+SUMMARY_ENV = f'      SUMMARY_BLOOM_BITS: "{int(SUMMARY_BLOOM_BITS)}"\n' if SUMMARY_BLOOM_BITS else ""
+
+# One exporter per coordinator: it polls a single directory, and its ages and
+# churn counters are kept per placement, so each needs its own state too.
+exporters = "\n".join(f"""  {exporter_name(k)}:
+    image: {EXPORTER_IMAGE}
+    hostname: {exporter_name(k)}
+{RUN_AS}      COORDINATOR_URL: http://{coord_name(k)}:{COORD_NET_PORT}
+      POLL_INTERVAL: "{DIRECTORY_POLL}"
+      PAGE_SIZE: "{DIRECTORY_PAGE_SIZE}"
+      SUMMARY_NAME: "{coord_name(k)}"
+{SUMMARY_ENV}    networks: [fleet]
+    volumes:
+      - ../monitoring/exporter:/exporter:ro
+      - ../data/{"exporter" if k == 1 else f"exporter-{k}"}:/state            # first-seen times, so ages survive a restart
+    command: ["python", "-u", "/exporter/directory_exporter.py"]
+""" for k in range(1, NUM_COORD + 1))
+
+_AGG_ROOT_PORTS = f'    ports:\n      - "127.0.0.1:{AGG_PORT}:9106"\n'
+aggregators = "\n".join(f"""  {name}:
+    image: {EXPORTER_IMAGE}
+    hostname: {name}
+{RUN_AS}      AGGREGATOR_NAME: "{name}"
+      AGGREGATOR_LEVEL: "{level}"
+      CHILDREN: "{','.join(children)}"
+      POLL_INTERVAL: "{AGG_POLL}"
+    networks: [fleet]
+{_AGG_ROOT_PORTS if root else ""}    volumes:
+      - ../monitoring/exporter:/exporter:ro
+    command: ["python", "-u", "/exporter/fleet_aggregator.py"]
+""" for name, level, children, root in AGGREGATORS)
+
+# One broker, in KRaft mode, with nothing kept beyond the container: events are
+# read once and a run's are worth nothing to the next. It runs as the image's
+# own user -- unlike everything else here it writes inside its container, and
+# does not start as an arbitrary uid.
+kafka_service = f"""  kafka:
+    image: {KAFKA_IMAGE}
+    hostname: kafka
+{f"    cgroup_parent: {CGROUP_PARENT}" + chr(10) if CGROUP_PARENT else ""}    networks: [fleet]
+    environment:
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_NUM_PARTITIONS: "4"
+      # Token ids as JSON compress several times over, and segments small
+      # enough that retention has something to delete.
+      KAFKA_COMPRESSION_TYPE: lz4
+      KAFKA_LOG_RETENTION_MS: "{int(KAFKA_RETENTION_MINUTES * 60000)}"
+      KAFKA_LOG_SEGMENT_BYTES: "134217728"
+      KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS: "60000"
+
+""" if KAFKA else ""
+
+compose = f"""# Generated by gen_compose.py — LMCache Fleet Demo (v0.5.8)
+# {NUM_SERVERS} MP servers (L1 DRAM + L2 fs) + {NUM_COORD} coordinator(s) + {NUM_SERVERS} stimulators.
+# Containers run as uid:gid {RUN_UID}:{RUN_GID}; project "{PROJECT}" scopes the network.
+# Regenerate with: NUM_SERVERS=<n> SEQ=<seqs> python3 gen_compose.py
+
+name: {PROJECT}
+
+networks:
+  fleet:
+    driver: bridge
+
+services:
+{kafka_service}{coordinators}
 
   prometheus:
     image: {PROM_IMAGE}
@@ -796,23 +1108,14 @@ services:
 {RUN_AS}    networks: [fleet]
     volumes:
       - ../monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../monitoring/rules.yml:/etc/prometheus/rules.yml:ro
       - ../data/prometheus:/prometheus
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
       - --storage.tsdb.retention.time={PROM_RETENTION}
 
-  directory-exporter:
-    image: {EXPORTER_IMAGE}
-    hostname: directory-exporter
-{RUN_AS}      COORDINATOR_URL: http://coordinator:{COORD_NET_PORT}
-      POLL_INTERVAL: "{DIRECTORY_POLL}"
-    networks: [fleet]
-    volumes:
-      - ../monitoring/exporter:/exporter:ro
-      - ../data/exporter:/state            # first-seen times, so ages survive a restart
-    command: ["python", "-u", "/exporter/directory_exporter.py"]
-
+{exporters}{chr(10) + aggregators if aggregators else ""}
   grafana:
     image: {GRAFANA_IMAGE}
     hostname: grafana
@@ -854,26 +1157,55 @@ scrape_targets = "\n".join(
     for i in range(1, NUM_SERVERS + 1)
 )
 
+# The `coordinator` label is what tells one pod's series from another's: the
+# coordinators and the exporters publish identical metric names.
+coordinator_targets = "\n".join(
+    f"""      - targets: ["{coord_name(k)}:{COORD_NET_PORT}"]
+        labels:
+          component: "coordinator"
+          coordinator: "{coord_name(k)}\""""
+    for k in range(1, NUM_COORD + 1))
+exporter_targets = "\n".join(
+    f"""      - targets: ["{exporter_name(k)}:9105"]
+        labels:
+          component: "directory-exporter"
+          coordinator: "{coord_name(k)}\""""
+    for k in range(1, NUM_COORD + 1))
+
+# `root` marks the one aggregator whose numbers are the whole fleet's, which is
+# what the dashboard reads; the rest are scraped so each level can be checked
+# against the one above.
+aggregator_job = ("""
+  - job_name: "lmcache-fleet"
+    static_configs:
+""" + "\n".join(
+    f"""      - targets: ["{name}:9106"]
+        labels:
+          component: "fleet-aggregator"
+          aggregator: "{name}"
+          level: "{level}"
+          root: "{'true' if root else 'false'}\""""
+    for name, level, _children, root in AGGREGATORS) + "\n") if AGGREGATORS else ""
+
 prometheus_yml = f"""# Generated by gen_compose.py — do not edit; regenerate with `make gen`.
 global:
   scrape_interval: {SCRAPE_INTERVAL}
   evaluation_interval: {SCRAPE_INTERVAL}
 
+rule_files:
+  - /etc/prometheus/rules.yml
+
 scrape_configs:
   - job_name: "lmcache-coordinator"
     metrics_path: /metrics
     static_configs:
-      - targets: ["coordinator:{COORD_NET_PORT}"]
-        labels:
-          component: "coordinator"
+{coordinator_targets}
 
   - job_name: "lmcache-directory"
-    scrape_interval: {DIRECTORY_POLL}s
+    scrape_interval: {DIRECTORY_SCRAPE:g}s
     static_configs:
-      - targets: ["directory-exporter:9105"]
-        labels:
-          component: "directory-exporter"
-
+{exporter_targets}
+{aggregator_job}
   - job_name: "lmcache-servers"
     metrics_path: /metrics
     static_configs:
@@ -885,13 +1217,15 @@ here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # invoking user by default, so owner-only write is enough; only fall back to
 # world-writable when RUN_UID has been overridden to someone else.
 BIND_MODE = 0o755 if str(os.getuid()) == RUN_UID else 0o777
-for sub in (([f"l2-server-{i}" for i in range(1, NUM_SERVERS + 1)]
+_l2_root = L2_DATA_DIR or os.path.join(here, "data")
+for sub in (([os.path.join(_l2_root, f"l2-server-{i}") for i in range(1, NUM_SERVERS + 1)]
              if L2_SHARED != "only" else [])
-            + ([f"l2-shared-{g}" for g in range(1, SHARE_GROUPS + 1)]
+            + ([os.path.join(_l2_root, f"l2-shared-{g}") for g in range(1, SHARE_GROUPS + 1)]
                if L2_SHARED != "0" else [])
             + ([os.path.join("trace-runs", TRACE_RUN)] if TRACE else [])
-            + ["prometheus", "grafana", "exporter"]
-            + (["coordinator"] if COORD_CHECKPOINT else [])):
+            + ["prometheus", "grafana"]
+            + ["exporter" if k == 1 else f"exporter-{k}" for k in range(1, NUM_COORD + 1)]
+            + ([coord_name(k) for k in range(1, NUM_COORD + 1)] if COORD_CHECKPOINT else [])):
     d = os.path.join(here, "data", sub)
     os.makedirs(d, exist_ok=True)
     os.chmod(d, BIND_MODE)
@@ -900,18 +1234,42 @@ mon = os.path.join(here, "monitoring")
 os.makedirs(mon, exist_ok=True)
 with open(os.path.join(mon, "prometheus.yml"), "w") as f:
     f.write(prometheus_yml)
+# json.dumps gives a double-quoted string that is valid YAML whatever the value
+# holds. Rewritten in place, so the running Prometheus sees it through its bind
+# mount; it rereads rules on SIGHUP, which the make targets send.
+with open(os.path.join(mon, "rules.yml"), "w") as f:
+    f.write("# Generated by gen_compose.py -- do not edit; regenerate with `make gen`.\n"
+            "groups:\n  - name: lmcache-fleet-run\n    rules:\n"
+            "      - record: lmcache_fleet_run_info\n        expr: vector(1)\n"
+            "        labels:\n"
+            + "".join(f"          {k}: {json.dumps(v)}\n" for k, v in RUN_INFO.items()))
 
 docker_dir = os.path.join(here, "docker")
 os.makedirs(docker_dir, exist_ok=True)
 out = os.path.join(docker_dir, "docker-compose.yml")
 with open(out, "w") as f:
     f.write(compose)
-print(f"wrote {out} ({NUM_SERVERS} servers, coordinator, stimulators, "
+print(f"wrote {out} ({NUM_SERVERS} servers, "
+      f"{'coordinator' if NUM_COORD == 1 else f'{NUM_COORD} coordinators'}, stimulators, "
       f"prometheus + grafana; SEQ={SEQS})")
 print("  compose no longer sits at the repo root: use make, or "
       "export COMPOSE_FILE=docker/docker-compose.yml")
 print(f"wrote {os.path.join(mon, 'prometheus.yml')} "
-      f"({NUM_SERVERS + 2} scrape targets)")
+      f"({NUM_SERVERS + 2 * NUM_COORD + len(AGGREGATORS)} scrape targets)")
+if AGGREGATORS:
+    print(f"aggregators: {len(AGGREGATORS)} in {AGG_LEVELS} level(s): "
+          + "; ".join(f"{name} (L{level}) <- "
+                      + ",".join(c.split("//")[1].split(":")[0] for c in children)
+                      for name, level, children, _root in AGGREGATORS))
+if NUM_COORD > 1:
+    _pods = {}
+    for _i in range(1, NUM_SERVERS + 1):
+        _pods.setdefault(coord_of(_i), []).append(_i)
+    print(f"coordinators: {NUM_COORD}, on host ports {COORD_PORT}-{COORD_PORT + NUM_COORD - 1}: "
+          + "; ".join(f"{coord_name(k)} <- servers {','.join(map(str, m))}"
+                      for k, m in sorted(_pods.items())))
+    print("  each tracks only its own servers: `make report` and `make check` read "
+          "the first one")
 
 # Key-space summary: what each stimulator drew, and how much the fleet covers.
 covered = set()
@@ -949,6 +1307,33 @@ if L2_SHARED != "0":
     print(f"L2 sharing: {SHARE_GROUPS} shared director{'y' if SHARE_GROUPS == 1 else 'ies'}: "
           + "; ".join(f"l2-shared-{g} <- servers {','.join(map(str, m))}"
                       for g, m in sorted(_groups.items())))
+# One eviction is one cache event: a server reports every key it evicted in a
+# single batch, and over Kafka a batch is a message. The client LMCache builds
+# refuses a message over 1 MB, with no flag to raise that, and drops the rest of
+# the flush with it -- so a tier that evicts thousands of keys at once punches a
+# hole in its coordinator's view every time it does. Measured: 3,900 keys in one
+# eviction was refused; a batch costs about 270 bytes a key.
+def _chunk_bytes(shape):
+    """Bytes of KV in one chunk under a bench shape spec."""
+    dims, dtype, layers = shape.split(":")
+    n_kv, _blocks, _tokens, heads, width = (int(v) for v in dims.strip("()").split(","))
+    return n_kv * heads * width * int(re.sub(r"\D", "", dtype)) // 8 * int(layers) * CHUNK_SIZE
+
+
+if KAFKA:
+    _chunk = _chunk_bytes(TRACE_SHAPE if TRACE else SHAPE_SPEC)
+    for _tier, _gib, _ratio, _knob in (
+            ("L1", L1_GIB, EVICT_RATIO, "EVICT_RATIO"),
+            ("local L2", L2_CAPACITY_GIB if L2_SHARED != "only" else 0, L2_EVICT_RATIO,
+             "L2_EVICT_RATIO"),
+            ("shared L2", L2_SHARED_CAPACITY_GIB if L2_SHARED != "0" else 0, L2_EVICT_RATIO,
+             "L2_EVICT_RATIO")):
+        _keys = _gib * 1024**3 * _ratio / _chunk
+        if _keys * 270 > 900_000:
+            print(f"WARNING: one {_tier} eviction is about {_keys:,.0f} keys, a "
+                  f"{_keys * 270 / 1e6:.1f} MB cache event, and Kafka messages stop at 1 MB: "
+                  f"the event will be refused and dropped. {_knob}="
+                  f"{900_000 / 270 * _chunk / (_gib * 1024**3):.2g} or less keeps it under.")
 if TRACE:
     print(f"trace: {TRACE}, route={TRACE_ROUTE}, {TRACE_LANES} lanes, "
           f"speedup {TRACE_SPEEDUP:g}, logs in data/trace-runs/{TRACE_RUN}/")

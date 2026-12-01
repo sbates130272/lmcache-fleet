@@ -20,7 +20,7 @@ endef
 export TARGETS_PY
 
 .DEFAULT_GOAL := help
-.PHONY: help image gen up stim restore trace trace-deps trace-synth trace-exgentic trace-analyze trace-report run dash targets report check shot test-plugins test-released dist publish-precheck publish down clean logs env-vars
+.PHONY: help image gen kafka-deps up stim restore trace trace-deps trace-synth trace-exgentic trace-analyze trace-report run dash targets report check shot test-plugins test-released dist publish-precheck publish down clean logs env-vars
 
 # One publishable distribution per plugins/<dir>/pyproject.toml, each built and
 # uploaded on its own. Discovered by wildcard rather than listed, so a new
@@ -41,17 +41,35 @@ image: ## Build the CPU-only lmcache image (no-op if it already exists)
 		echo "building $(LMCACHE_IMAGE) from docker/Dockerfile..."; \
 		docker build -f docker/Dockerfile -t $(LMCACHE_IMAGE) . ; }
 
+# gen rewrites Prometheus' config and its rule file in place, and the rule file
+# is where the dashboard's description of the run comes from. A Prometheus that
+# is already running rereads both on SIGHUP; one that is not ignores this.
+RELOAD_PROM = @$(COMPOSE) kill -s SIGHUP prometheus >/dev/null 2>&1 || true
+
 gen: ## Regenerate docker-compose.yml for NUM servers
 	NUM_SERVERS=$(NUM) SEQ=$(SEQ) python3 scripts/gen_compose.py
 
-up: image gen ## Regenerate, then start the fleet plus prometheus and grafana
+# LMCache's Kafka transport needs confluent-kafka, which the image does not
+# carry. Installed under data/ like the trace tools, so it survives `make
+# clean`, and pinned below 2.16 as LMCache pins it: with 2.16 the coordinator's
+# /metrics handler blocks its event loop for good on the first scrape.
+kafka-deps: image ## Install the Kafka client under data/kafka-site (for EVENT_TRANSPORT=kafka)
+	@mkdir -p data/kafka-site
+	@test -d data/kafka-site/confluent_kafka || docker run --rm $(CGROUP_RUN) --entrypoint "" \
+		--user "$(shell id -u):$(shell id -g)" -e HOME=/tmp \
+		-v "$(CURDIR)/data/kafka-site:/site" $(LMCACHE_IMAGE) \
+		/opt/venv/bin/pip install -q --target /site 'confluent-kafka>=2.3.0,<2.16'
+
+up: image $(if $(filter kafka,$(EVENT_TRANSPORT)),kafka-deps) gen ## Regenerate, then start the fleet plus prometheus and grafana
 	$(COMPOSE) up -d
+	$(RELOAD_PROM)
 	@echo "waiting for servers to be healthy..."
 	@$(COMPOSE) ps --format '{{.Name}} {{.Status}}'
 	@$(MAKE) --no-print-directory dash
 
 stim: image gen ## Run the one-shot stimulators to store KV chunks
 	$(COMPOSE) --profile stim up --detach $(shell seq 1 $(NUM) | sed 's/^/stim-/')
+	$(RELOAD_PROM)
 
 # The read side, and separate on purpose: the stimulators only store, so what
 # gets fetched back, how fast and in what order is this target's alone. Run it
@@ -59,6 +77,7 @@ stim: image gen ## Run the one-shot stimulators to store KV chunks
 # changes only the stim and restore services, so the servers are left running.
 restore: image gen ## Run the one-shot restore stimulators to fetch KV chunks back
 	$(COMPOSE) --profile restore up --detach $(shell seq 1 $(NUM) | sed 's/^/restore-/')
+	$(RELOAD_PROM)
 
 # Replays a token trace instead of the synthetic windows: every trace-N computes
 # the same schedule and keeps the requests routed to its own server. Pass the
@@ -66,6 +85,7 @@ restore: image gen ## Run the one-shot restore stimulators to fetch KV chunks ba
 trace: image gen ## Replay the token trace TRACE (a directory under data/traces)
 	@test -n "$(TRACE)" || { echo "set TRACE=<dir under data/traces>, e.g. TRACE=synth"; exit 1; }
 	$(COMPOSE) --profile trace up --detach $(shell seq 1 $(NUM) | sed 's/^/trace-/')
+	$(RELOAD_PROM)
 
 # `up` and `stim` stay separate so the stimulators can be re-run against a warm
 # fleet, or the fleet inspected before anything is stored. For a plain run,
@@ -252,7 +272,7 @@ down: ## Stop and remove the fleet containers
 
 clean: down ## Stop the fleet and delete cached L2 blobs plus metric history
 	@echo "removing bind-mount contents under ./data/"
-	rm -rf ./data/l2-server-* ./data/l2-shared-* ./data/prometheus ./data/grafana ./data/exporter ./data/coordinator
+	rm -rf ./data/l2-server-* ./data/l2-shared-* $(if $(L2_DATA_DIR),$(L2_DATA_DIR)/l2-server-* $(L2_DATA_DIR)/l2-shared-*) ./data/prometheus ./data/grafana ./data/exporter* ./data/coordinator*
 
 ##@ Help
 

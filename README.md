@@ -125,6 +125,22 @@ L2 latency can be modelled too, with or without dedup:
 `L2_READ_DELAY_MS`, `L2_WRITE_DELAY_MS`, their `_PER_MB` variants, and
 `L2_DELAY_JITTER`. `L2_LINK_MODE=symlink` makes the sharing visible in `ls -l`.
 
+**Where the files go.** Almost no disk space is not the same as almost no
+disk work. Every block is still a create, a rename and a link, twice over with
+a shared tier, and an eviction is as many deletes: 80 servers replaying agent
+traces saturated a SATA SSD within three hours, after which the disk set the
+fleet's pace (55% of the trace's) and in the end starved everything else on
+it. `L2_DATA_DIR` puts the L2 directories somewhere else, as an absolute path;
+under dedup they are a few GB of links, so RAM is the obvious place:
+
+```bash
+L2_DEDUP=1 L2_DATA_DIR=/dev/shm/lmcache-l2 make up NUM=4
+```
+
+A tier's speed is then whatever the delays below say it is, which is where a
+model of it belongs. `make clean` empties the directory, given the same
+variable; without it the links stay in memory.
+
 **What is fake.** An L2 read returns the shared block, not the KV stored under
 that key. The store path, key directory, eviction, and L2 traffic are all real;
 L2 *contents* are not. `gen_compose.py` therefore drops the stimulators' `--url`
@@ -378,6 +394,159 @@ run's state rather than leaving a stale checkpoint for the next fleet to
 resume from. `COORD_CHECKPOINT=0` turns it off and the coordinator keeps
 nothing.
 
+## When One Coordinator Is Not Enough
+
+A coordinator is one process, and it decodes and applies every cache event on
+one event loop. A server posts its events about once a second, gives the post
+two seconds, and does not retry: a post that times out is dropped, and a late
+one that still arrives is rejected as a duplicate of the newer one already
+applied. So an overloaded coordinator does not slow down, it stops being right,
+and spends its core decoding posts it will throw away.
+
+Measured on 100 servers replaying 2M agent sessions (92 requests a second,
+about 850 events a request) against a single coordinator: 81 batches a second
+applied, 300 decoded and rejected, 579 never received, 47,000 events a second
+dropped by servers, every server's view incomplete. Cache hits were unaffected
+— the coordinator is not on the request path — but every panel built on the
+key directory under-reported.
+
+`NUM_COORD` deals the servers across that many coordinators:
+
+```bash
+L2_DEDUP=1 NUM_COORD=2 make up NUM=20     # two coordinators, ten servers each
+```
+
+LMCache v0.5.8 has no coordinator clustering, so these are pods, not a cluster:
+each coordinator tracks its own servers and knows nothing of the rest, with its
+own directory exporter and its own host port, counting up from `COORD_PORT`.
+Prometheus labels every series with its `coordinator`, and the dashboard's
+fleet totals sum across them. The same trace at the same load per server, ten
+servers to a coordinator: 65 batches a second applied by each, none rejected,
+missing or dropped, event loop blocked 4% of the time.
+
+Three things to know:
+
+- **Totals are sums of pods.** A key held under two coordinators is counted
+  twice in "Keys Tracked", and "Most Reused Blocks" lists each pod's top ten.
+- **`make report` and `make check` read the first coordinator only.**
+- **A shared L2 is tracked per pod.** Each coordinator records the shared
+  placements its own servers report. `NUM_COORD` equal to `SHARE_GROUPS` gives
+  every shared directory exactly one coordinator.
+
+Two more knobs for a large fleet. `KV_EVENT_LOG_SIZE` (default 0 here) is the
+servers' KV-event channel: a log and a token cache kept for engines that
+subscribe to it, which nothing in this fleet does, and which otherwise grows by
+about a quarter of a GiB an hour per server until its bounds are reached.
+`DIRECTORY_PAGE_SIZE` (default 1000, at most 10000) is how many keys the
+exporter reads at a time; on a directory of tens of thousands of keys, larger
+pages cost the coordinator fewer passes over it. `DIRECTORY_POLL` can then be
+minutes: Prometheus reads the exporter's last finished poll at most a minute
+apart regardless, so the panels do not go stale between polls.
+
+## Above the Coordinators: Fleet Aggregators
+
+Coordinators that each track their own servers leave nobody who can say how
+many distinct blocks the fleet holds, which are reused most, or which
+coordinator to ask about one. Collecting their keys in one place is not the
+answer: that is the directory the fleet outgrew, one level up.
+
+Instead each directory exporter publishes a **summary** of its coordinator's
+directory at `/summary`, built so that the summary of several directories is
+computed from their summaries alone
+([fleet_summary.py](monitoring/exporter/fleet_summary.py)): counts, which add;
+HyperLogLog sketches of block hashes, which merge by taking the larger of each
+register, so a block under ten coordinators counts once; the hundred most
+accessed blocks, whose counts add; and a Bloom filter of block hashes, which
+merges by OR. A **fleet aggregator**
+([fleet_aggregator.py](monitoring/exporter/fleet_aggregator.py)) reads its
+children's summaries, merges them, and serves the result in the same form.
+
+That last part is what makes it a tree rather than a tier. An aggregator's
+children can be aggregators, each level holds a bounded summary per child
+however many servers lie beneath it, and merging is associative, so the root
+reports the same numbers however the coordinators are grouped.
+[check_fleet_summary.py](scripts/check_fleet_summary.py) asserts exactly that —
+eight directories merged flat, as a binary tree, unevenly and as a chain eight
+deep, each level over the wire, all agree — and runs in CI.
+
+```bash
+L2_DEDUP=1 NUM_COORD=4 make up NUM=8                # one aggregator over four coordinators
+L2_DEDUP=1 NUM_COORD=4 AGG_FANOUT=2 make up NUM=8   # two over pairs, and a root over those
+curl -s "localhost:9106/locate?hash=<chunk hash>"   # which coordinators may hold a block
+```
+
+Aggregators run whenever `NUM_COORD` is more than one. `AGG_FANOUT` is children
+per aggregator: 0 puts one over everything, and anything from 2 up builds
+levels until one root remains, always the service `aggregator`, published on
+`AGG_PORT`. The dashboard's "Whole Fleet" row reads the root.
+
+Measured on 8 servers under 4 coordinators with two levels of aggregator,
+against every key read directly from the four coordinators: 26,070 blocks
+added up, exact; 24,166 distinct, reported as 24,209 (0.18% over); the five
+most reused identical, each correctly found under all four coordinators; and
+`/locate` naming exactly the right coordinators for a block under all four,
+under one, and under none, asking only the children that could hold it.
+
+What it does not do:
+
+- **Distinct counts are estimates**, about 0.4% off. "Copies beyond the first"
+  is the difference of two large numbers and carries that error whole: 1,861
+  reported against 1,904.
+- **The most-reused list can miss a block** that is outside every coordinator's
+  own hundred but large in total.
+- **`/locate` is a hint.** A filter can name a coordinator that does not hold
+  the block (about 1% of the time at 870,000 blocks under the root, more past
+  that; `SUMMARY_BLOOM_BITS` sizes it, the same at every level), never the
+  reverse. Check with the coordinator, as with any directory answer.
+- **It is as fresh as its slowest path**: an exporter's poll plus one
+  aggregator interval per level. A child that stops answering keeps its last
+  summary and is counted as stale.
+
+**Kafka instead?** LMCache can carry cache events over Kafka rather than HTTP
+posts, and it is the better transport, not an alternative to this. Tried on
+four servers with the coordinator frozen for 30 seconds mid-run: over HTTP it
+lost 1,436 batches and ended with 2,212 of 2,400 L2 placements and every
+server's view incomplete; over Kafka it ended with all 2,400 and no gaps,
+because a late coordinator reads what it missed instead of the servers
+dropping it. Two coordinators in one consumer group do split the stream
+between them. But the split follows Kafka's partitioning, not which
+coordinator a server registered with, so a coordinator ends up holding
+placements for servers it has never heard of; and each coordinator still holds
+only its share, with nothing above it. Kafka fixes loss. It does not add the
+view across coordinators, which is what the aggregators are for.
+
+```bash
+L2_DEDUP=1 NUM_COORD=2 EVENT_TRANSPORT=kafka make up NUM=20
+```
+
+`EVENT_TRANSPORT=kafka` adds one broker and gives every coordinator a topic of
+its own, which its servers produce to and it alone reads, so the pods stay
+what `NUM_COORD` made them. `make up` installs the client LMCache needs under
+`data/kafka-site` first (`make kafka-deps`): the image carries none, and it is
+pinned below 2.16 as LMCache pins it, because with 2.16.2 the coordinator's
+`/metrics` handler blocks its event loop for good on the first scrape. The
+broker keeps events for `KAFKA_RETENTION_MINUTES` (30) and nothing outlives
+its container. That is how long a coordinator can be away and still catch up,
+and what bounds the disk. On the dashboard, "Event Backlog" is what an
+overloaded coordinator does here instead of dropping events.
+
+One thing still loses events over Kafka, and gen_compose warns when a
+configuration would do it. A server reports every key of one eviction in a
+single batch, a batch is one Kafka message, and the client LMCache builds
+refuses a message over 1 MB — with no flag to raise that — and drops the rest
+of the flush along with it. At about 270 bytes a key that is some 3,500 keys:
+an L2 of 0.3 GiB in 8 KiB chunks evicting the default 20% at a time is 7,900.
+`L2_EVICT_RATIO` (and `EVICT_RATIO` for L1) set how much goes at once.
+
+Measured on 20 servers under 2 coordinators, replaying agent traces at three
+times real time for 26 minutes, 101,441 requests: each coordinator applied
+about 200 batches a second with at most 401 waiting, held 306,000 keys, and
+saw 343,000 L2 evictions, with `L2_EVICT_RATIO=0.05`. Nothing dropped, nothing
+missing, no server with a gap in its view. The same run at the default ratio
+lost 216,000 events from the first L2 eviction on; over HTTP, ten servers to a
+coordinator at a third of that rate were dropping about 1,000 events a second
+once each directory passed 150,000 keys.
+
 ## Monitoring the Fleet
 
 `make up` also starts Prometheus and Grafana on the fleet network. Grafana is the
@@ -394,7 +563,21 @@ Prometheus scrapes `/metrics` on the coordinator (`:9300`) and on every MP serve
 (`:8080` — *not* the server's `--prometheus-port 9090`, which does not bind when
 metrics are already on the HTTP app). `make targets` lists them with their health.
 
-The **LMCache Fleet** dashboard pairs the two views, because they are not
+**What the run is, and whether it is healthy.** The dashboard opens on a
+table describing the fleet it is showing — tier sizes and eviction, what the
+L2 simulator is doing, the workload — and a row of health tiles under it:
+servers up and down, the coordinator, how busy it is, how late and how lossy
+the cache-event stream is, and how stale the directory inventory is. None of
+the settings are in any LMCache metric, so gen_compose writes them as the
+labels of one constant series, `lmcache_fleet_run_info`, in a generated
+Prometheus rule (`monitoring/rules.yml`); the make targets send Prometheus a
+SIGHUP so a regenerated description is picked up. A rule rather than the
+exporter, because the description is most wanted when the exporter and the
+coordinator are the things in trouble. The coordinator tiles are the ones to
+watch on a large fleet: it is a single process, and once it falls behind the
+servers time out, drop events, and the directory panels quietly under-report.
+
+The rest of the dashboard pairs two views, because they are not
 interchangeable:
 
 - *Coordinator view* — keys tracked, placements by tier, fleet bytes by tier, and
